@@ -1,0 +1,6 @@
+{
+  "name": "CareerPilot AI",
+  "description": "Your AI-Powered Career Companion — discover jobs, analyze and build resumes, research employers, practice interviews, plan career roadmaps, and track applications.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
