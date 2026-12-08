@@ -21,7 +21,7 @@ interface AuthViewProps {
   theme: ThemeMode;
   onToggleTheme: () => void;
   onAuthenticated: (payload: {
-    token: string;
+    csrfToken?: string;
     user: UserAccount;
     profile: UserProfile;
     settings: UserSettings;
@@ -77,7 +77,7 @@ export default function AuthView({ theme, onToggleTheme, onAuthenticated }: Auth
           : { email, password };
 
       const res = await apiRequest<{
-        token: string;
+        csrfToken?: string;
         user: UserAccount;
         profile: UserProfile;
         settings: UserSettings;

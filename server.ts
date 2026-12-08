@@ -1,18 +1,31 @@
 import 'dotenv/config';
 import express from 'express';
+import cookieParser from 'cookie-parser';
 import path from 'path';
 import { createServer as createViteServer } from 'vite';
 import authAndProfileRoutes from './server/routes/authAndProfile';
 import careerFeaturesRoutes from './server/routes/careerFeatures';
+import { verifyCsrfProtection } from './server/auth';
+import { createSecurityHeadersMiddleware, trustedCorsMiddleware } from './server/middleware/security';
 import './server/db';
 
 const PORT = 3000;
 const isProd = process.env.NODE_ENV === 'production';
 
+function parseTrustProxyHops(): number {
+  const raw = process.env.TRUST_PROXY_HOPS;
+  if (!raw) return 1;
+  const parsed = Number.parseInt(raw, 10);
+  return Number.isFinite(parsed) && parsed >= 0 ? parsed : 1;
+}
+
 async function startServer() {
   const app = express();
 
+  app.set('trust proxy', parseTrustProxyHops());
   app.disable('x-powered-by');
+  app.use(createSecurityHeadersMiddleware(isProd));
+  app.use(cookieParser());
   app.use(express.json({ limit: '2mb' }));
   app.use(express.urlencoded({ extended: true, limit: '2mb' }));
 
@@ -20,6 +33,8 @@ async function startServer() {
     res.json({ status: 'ok', app: 'CareerPilot AI' });
   });
 
+  app.use('/api', trustedCorsMiddleware);
+  app.use('/api', verifyCsrfProtection);
   app.use('/api', authAndProfileRoutes);
   app.use('/api', careerFeaturesRoutes);
 

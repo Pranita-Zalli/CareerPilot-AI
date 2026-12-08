@@ -1,18 +1,59 @@
-let authToken: string | null = null;
+const CSRF_COOKIE_NAME = 'cp_csrf';
+const STATE_CHANGING_METHODS = new Set(['POST', 'PUT', 'PATCH', 'DELETE']);
 
-export function setAuthToken(token: string | null): void {
-  authToken = token;
+let csrfTokenCache: string | null = null;
+
+function readCookie(name: string): string | null {
+  if (typeof document === 'undefined' || !document.cookie) return null;
+  const parts = document.cookie.split(';');
+  for (const part of parts) {
+    const idx = part.indexOf('=');
+    if (idx === -1) continue;
+    const key = part.slice(0, idx).trim();
+    if (key === name) {
+      return decodeURIComponent(part.slice(idx + 1).trim());
+    }
+  }
+  return null;
 }
 
-export function getAuthToken(): string | null {
-  return authToken;
+export function setCsrfToken(token: string | null): void {
+  csrfTokenCache = token;
+}
+
+export async function ensureCsrfToken(forceRefresh = false): Promise<string | null> {
+  if (!forceRefresh) {
+    const existing = csrfTokenCache || readCookie(CSRF_COOKIE_NAME);
+    if (existing) {
+      csrfTokenCache = existing;
+      return existing;
+    }
+  }
+
+  try {
+    const res = await fetch('/api/auth/csrf', {
+      method: 'GET',
+      credentials: 'same-origin',
+    });
+    if (!res.ok) return null;
+    const data = (await res.json()) as { csrfToken?: string };
+    if (typeof data.csrfToken === 'string' && data.csrfToken.length >= 32) {
+      csrfTokenCache = data.csrfToken;
+      return data.csrfToken;
+    }
+  } catch {
+    // Ignore transient network failures; caller will handle fetch error.
+  }
+  return null;
 }
 
 export class ApiError extends Error {
   status: number;
-  constructor(message: string, status: number) {
+  retryAfter?: number;
+  constructor(message: string, status: number, retryAfter?: number) {
     super(message);
     this.status = status;
+    this.retryAfter = retryAfter;
   }
 }
 
@@ -22,11 +63,18 @@ export async function apiRequest<T>(
     method?: string;
     body?: unknown;
     formData?: FormData;
-  } = {}
+  } = {},
+  hasRetriedCsrf = false
 ): Promise<T> {
+  const method = (options.method ?? 'GET').toUpperCase();
   const headers: Record<string, string> = {};
-  if (authToken) {
-    headers.Authorization = `Bearer ${authToken}`;
+
+  if (STATE_CHANGING_METHODS.has(method)) {
+    const csrfToken = await ensureCsrfToken(false);
+    if (csrfToken) {
+      headers['X-CSRF-Token'] = csrfToken;
+    }
+    headers['X-Requested-With'] = 'XMLHttpRequest';
   }
 
   let body: BodyInit | undefined;
@@ -38,9 +86,10 @@ export async function apiRequest<T>(
   }
 
   const res = await fetch(`/api${path}`, {
-    method: options.method ?? 'GET',
+    method,
     headers,
     body,
+    credentials: 'same-origin',
   });
 
   const text = await res.text();
@@ -53,12 +102,32 @@ export async function apiRequest<T>(
     }
   }
 
+  if (typeof data.csrfToken === 'string' && data.csrfToken.length >= 32) {
+    csrfTokenCache = data.csrfToken;
+  }
+
+  // If CSRF token became stale (e.g. after a server restart), refresh once and retry.
+  if (
+    res.status === 403 &&
+    !hasRetriedCsrf &&
+    STATE_CHANGING_METHODS.has(method) &&
+    typeof data.error === 'string' &&
+    data.error.toLowerCase().includes('csrf')
+  ) {
+    const refreshed = await ensureCsrfToken(true);
+    if (refreshed) {
+      return apiRequest<T>(path, options, true);
+    }
+  }
+
   if (!res.ok) {
+    const retryHeader = res.headers.get('Retry-After');
+    const retryAfter = retryHeader ? Number.parseInt(retryHeader, 10) : undefined;
     const message =
       typeof data.error === 'string' && data.error.trim().length > 0
         ? data.error
         : `Request failed (${res.status})`;
-    throw new ApiError(message, res.status);
+    throw new ApiError(message, res.status, Number.isFinite(retryAfter) ? retryAfter : undefined);
   }
 
   return data as T;

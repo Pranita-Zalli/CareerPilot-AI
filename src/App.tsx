@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useState } from 'react';
-import { apiRequest, setAuthToken } from './lib/api';
+import { Compass } from 'lucide-react';
+import { apiRequest, ensureCsrfToken, setCsrfToken } from './lib/api';
 import type {
   AppNotification,
   FontSizeMode,
@@ -33,6 +34,7 @@ function applyAppearance(theme: ThemeMode, fontSize: FontSizeMode) {
 }
 
 export default function App() {
+  const [authChecking, setAuthChecking] = useState(true);
   const [user, setUser] = useState<UserAccount | null>(null);
   const [profile, setProfile] = useState<UserProfile | null>(null);
   const [settings, setSettings] = useState<UserSettings | null>(null);
@@ -58,6 +60,37 @@ export default function App() {
     }
   }, [effectiveTheme, effectiveFont]);
 
+  useEffect(() => {
+    let active = true;
+    async function restoreSession() {
+      try {
+        const res = await apiRequest<{
+          csrfToken?: string;
+          user: UserAccount;
+          profile: UserProfile;
+          settings: UserSettings;
+        }>('/auth/me');
+        if (!active) return;
+        if (res.csrfToken) setCsrfToken(res.csrfToken);
+        setUser(res.user);
+        setProfile(res.profile);
+        setSettings(res.settings);
+      } catch {
+        if (!active) return;
+        setUser(null);
+        setProfile(null);
+        setSettings(null);
+        await ensureCsrfToken(true);
+      } finally {
+        if (active) setAuthChecking(false);
+      }
+    }
+    restoreSession();
+    return () => {
+      active = false;
+    };
+  }, []);
+
   const refreshNotifications = useCallback(async () => {
     if (!user) return;
     try {
@@ -75,12 +108,12 @@ export default function App() {
   }, [user, refreshCounter, refreshNotifications]);
 
   function handleAuthenticated(payload: {
-    token: string;
+    csrfToken?: string;
     user: UserAccount;
     profile: UserProfile;
     settings: UserSettings;
   }) {
-    setAuthToken(payload.token);
+    if (payload.csrfToken) setCsrfToken(payload.csrfToken);
     setUser(payload.user);
     setProfile(payload.profile);
     setSettings(payload.settings);
@@ -89,11 +122,18 @@ export default function App() {
 
   async function handleSignOut() {
     try {
-      await apiRequest('/auth/logout', { method: 'POST' });
+      const res = await apiRequest<{ ok: boolean; csrfToken?: string }>('/auth/logout', {
+        method: 'POST',
+      });
+      if (res.csrfToken) {
+        setCsrfToken(res.csrfToken);
+      } else {
+        setCsrfToken(null);
+      }
     } catch {
-      // ignore if session already ended
+      setCsrfToken(null);
+      await ensureCsrfToken(true);
     }
-    setAuthToken(null);
     setUser(null);
     setProfile(null);
     setSettings(null);
@@ -133,6 +173,24 @@ export default function App() {
   function handleResearchCompany(companyName: string) {
     setResearchTargetCompany(companyName);
     setActivePage('company-research');
+  }
+
+  if (authChecking) {
+    return (
+      <div className="min-h-screen bg-[#F6F7FC] dark:bg-[#0B1020] text-[#182238] dark:text-[#F4F6FF] flex items-center justify-center px-4">
+        <div className="flex flex-col items-center gap-3 text-center">
+          <div className="w-11 h-11 rounded-2xl cp-btn-primary flex items-center justify-center text-white shadow-sm animate-pulse">
+            <Compass className="w-6 h-6" />
+          </div>
+          <div className="space-y-1">
+            <p className="text-sm font-semibold tracking-tight">CareerPilot AI</p>
+            <p className="text-xs text-[#66758D] dark:text-[#9AA8C0]">
+              Restoring your workspace session...
+            </p>
+          </div>
+        </div>
+      </div>
+    );
   }
 
   if (!user || !profile || !settings) {

@@ -284,7 +284,7 @@ export default function AppShell({
               </button>
 
               {notifOpen && (
-                <div className="absolute right-0 mt-2 w-80 max-w-[90vw] rounded-2xl bg-white dark:bg-[#131B2E] border border-[#E5E9F2] dark:border-white/10 shadow-xl overflow-hidden z-40">
+                <div className="fixed left-3 right-3 top-[68px] w-auto sm:absolute sm:left-auto sm:right-0 sm:top-auto sm:mt-2 sm:w-80 sm:max-w-[calc(100vw-2rem)] rounded-2xl bg-white dark:bg-[#131B2E] border border-[#E5E9F2] dark:border-white/10 shadow-xl overflow-hidden z-40">
                   <div className="px-4 py-3 border-b border-[#E5E9F2] dark:border-white/10 flex items-center justify-between">
                     <span className="text-sm font-semibold">Notifications</span>
                     <span className="text-xs text-[#66758D] dark:text-[#9AA8C0] tabular-nums">
@@ -338,7 +338,7 @@ export default function AppShell({
               </button>
 
               {menuOpen && (
-                <div className="absolute right-0 mt-2 w-60 rounded-2xl bg-white dark:bg-[#131B2E] border border-[#E5E9F2] dark:border-white/10 shadow-xl overflow-hidden z-40">
+                <div className="absolute right-0 mt-2 w-60 max-w-[calc(100vw-1.5rem)] rounded-2xl bg-white dark:bg-[#131B2E] border border-[#E5E9F2] dark:border-white/10 shadow-xl overflow-hidden z-40">
                   <div className="px-4 py-3 border-b border-[#E5E9F2] dark:border-white/10">
                     <p className="text-sm font-semibold truncate">{user.name}</p>
                     <p className="text-xs text-[#66758D] dark:text-[#9AA8C0] truncate">{user.email}</p>

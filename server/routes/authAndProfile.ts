@@ -2,13 +2,26 @@ import { Router } from 'express';
 import { db, safeJsonParse } from '../db';
 import {
   AuthenticatedRequest,
+  CSRF_COOKIE_NAME,
+  clearSessionCookie,
+  createCsrfTokenForSession,
   createSession,
   ensureUserDefaults,
+  getActiveSessionFromCookie,
   hashPassword,
+  issueCsrfCookie,
   requireAuth,
+  revokeOtherUserSessions,
   revokeSession,
+  setSessionCookie,
   verifyPassword,
 } from '../auth';
+import {
+  loginAccountLimiter,
+  loginIpLimiter,
+  sensitiveAuthLimiter,
+  signupLimiter,
+} from '../middleware/rateLimiters';
 import { cleanString, cleanStringArray } from '../utils/cache';
 import { isGeminiConfigured, isGroqConfigured } from '../services/aiService';
 import { getJobProviderConfig } from '../services/jobSearchService';
@@ -56,7 +69,23 @@ function mapSettingsRow(userId: number, row: Record<string, unknown>) {
   };
 }
 
-router.post('/auth/signup', (req, res) => {
+router.get('/auth/csrf', (req, res) => {
+  const activeSession = getActiveSessionFromCookie(req);
+  if (activeSession) {
+    const csrfToken = issueCsrfCookie(req, res, createCsrfTokenForSession(activeSession.tokenHash));
+    res.json({ csrfToken });
+    return;
+  }
+
+  const existing =
+    typeof req.cookies?.[CSRF_COOKIE_NAME] === 'string' && req.cookies[CSRF_COOKIE_NAME].length >= 32
+      ? req.cookies[CSRF_COOKIE_NAME]
+      : undefined;
+  const csrfToken = issueCsrfCookie(req, res, existing);
+  res.json({ csrfToken });
+});
+
+router.post('/auth/signup', signupLimiter, (req, res) => {
   const name = cleanString(req.body?.name, 100);
   const email = cleanString(req.body?.email, 160).toLowerCase();
   const password = typeof req.body?.password === 'string' ? req.body.password : '';
@@ -92,7 +121,10 @@ router.post('/auth/signup', (req, res) => {
     db.prepare('UPDATE user_profiles SET target_role = ? WHERE user_id = ?').run(targetRole, userId);
   }
 
-  const token = createSession(userId);
+  const { rawToken, tokenHash } = createSession(userId);
+  setSessionCookie(req, res, rawToken);
+  const csrfToken = issueCsrfCookie(req, res, createCsrfTokenForSession(tokenHash));
+
   const user = db
     .prepare('SELECT id, name, email, created_at FROM users WHERE id = ?')
     .get(userId) as { id: number; name: string; email: string; created_at: string };
@@ -100,14 +132,14 @@ router.post('/auth/signup', (req, res) => {
   const settingsRow = db.prepare('SELECT * FROM user_settings WHERE user_id = ?').get(userId) as Record<string, unknown>;
 
   res.status(201).json({
-    token,
+    csrfToken,
     user,
     profile: mapProfileRow(user, profileRow),
     settings: mapSettingsRow(userId, settingsRow),
   });
 });
 
-router.post('/auth/login', (req, res) => {
+router.post('/auth/login', loginIpLimiter, loginAccountLimiter, (req, res) => {
   const email = cleanString(req.body?.email, 160).toLowerCase();
   const password = typeof req.body?.password === 'string' ? req.body.password : '';
 
@@ -128,13 +160,16 @@ router.post('/auth/login', (req, res) => {
   }
 
   ensureUserDefaults(row.id);
-  const token = createSession(row.id);
+  const { rawToken, tokenHash } = createSession(row.id);
+  setSessionCookie(req, res, rawToken);
+  const csrfToken = issueCsrfCookie(req, res, createCsrfTokenForSession(tokenHash));
+
   const user = { id: row.id, name: row.name, email: row.email, created_at: row.created_at };
   const profileRow = db.prepare('SELECT * FROM user_profiles WHERE user_id = ?').get(row.id) as Record<string, unknown>;
   const settingsRow = db.prepare('SELECT * FROM user_settings WHERE user_id = ?').get(row.id) as Record<string, unknown>;
 
   res.json({
-    token,
+    csrfToken,
     user,
     profile: mapProfileRow(user, profileRow),
     settings: mapSettingsRow(row.id, settingsRow),
@@ -145,22 +180,26 @@ router.post('/auth/logout', requireAuth, (req: AuthenticatedRequest, res) => {
   if (req.sessionTokenHash) {
     revokeSession(req.sessionTokenHash);
   }
-  res.json({ ok: true });
+  clearSessionCookie(req, res);
+  const csrfToken = issueCsrfCookie(req, res);
+  res.json({ ok: true, csrfToken });
 });
 
 router.get('/auth/me', requireAuth, (req: AuthenticatedRequest, res) => {
   const user = req.user!;
   ensureUserDefaults(user.id);
+  const csrfToken = issueCsrfCookie(req, res, createCsrfTokenForSession(req.sessionTokenHash!));
   const profileRow = db.prepare('SELECT * FROM user_profiles WHERE user_id = ?').get(user.id) as Record<string, unknown>;
   const settingsRow = db.prepare('SELECT * FROM user_settings WHERE user_id = ?').get(user.id) as Record<string, unknown>;
   res.json({
+    csrfToken,
     user,
     profile: mapProfileRow(user, profileRow),
     settings: mapSettingsRow(user.id, settingsRow),
   });
 });
 
-router.post('/auth/change-password', requireAuth, (req: AuthenticatedRequest, res) => {
+router.post('/auth/change-password', requireAuth, sensitiveAuthLimiter, (req: AuthenticatedRequest, res) => {
   const user = req.user!;
   const currentPassword = typeof req.body?.current_password === 'string' ? req.body.current_password : '';
   const newPassword = typeof req.body?.new_password === 'string' ? req.body.new_password : '';
@@ -181,10 +220,13 @@ router.post('/auth/change-password', requireAuth, (req: AuthenticatedRequest, re
 
   const { hash, salt } = hashPassword(newPassword);
   db.prepare('UPDATE users SET password_hash = ?, password_salt = ? WHERE id = ?').run(hash, salt, user.id);
+  if (req.sessionTokenHash) {
+    revokeOtherUserSessions(user.id, req.sessionTokenHash);
+  }
   res.json({ ok: true });
 });
 
-router.delete('/auth/account', requireAuth, (req: AuthenticatedRequest, res) => {
+router.delete('/auth/account', requireAuth, sensitiveAuthLimiter, (req: AuthenticatedRequest, res) => {
   const user = req.user!;
   const password = typeof req.body?.password === 'string' ? req.body.password : '';
   const row = db
@@ -197,7 +239,9 @@ router.delete('/auth/account', requireAuth, (req: AuthenticatedRequest, res) => 
   }
 
   db.prepare('DELETE FROM users WHERE id = ?').run(user.id);
-  res.json({ ok: true });
+  clearSessionCookie(req, res);
+  const csrfToken = issueCsrfCookie(req, res);
+  res.json({ ok: true, csrfToken });
 });
 
 router.get('/profile', requireAuth, (req: AuthenticatedRequest, res) => {

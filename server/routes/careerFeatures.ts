@@ -14,6 +14,15 @@ import {
 import { searchJobs } from '../services/jobSearchService';
 import { researchCompany, CompanyResearchError } from '../services/companyResearchService';
 import { extractResumeFileText } from '../services/fileExtractService';
+import {
+  assistantChatLimiter,
+  companyResearchLimiter,
+  interviewAiLimiter,
+  jobSearchLimiter,
+  resumeAnalysisLimiter,
+  resumeBuilderAssistLimiter,
+  roadmapGenerateLimiter,
+} from '../middleware/rateLimiters';
 import { APPLICATION_STATUSES, type ApplicationStatus } from '../../src/types/career';
 
 const router = Router();
@@ -473,7 +482,7 @@ router.get('/notifications', requireAuth, (req: AuthenticatedRequest, res) => {
 // SMART JOB SEARCH & SAVED JOBS
 // ============================================================================
 
-router.get('/jobs/search', requireAuth, async (req: AuthenticatedRequest, res) => {
+router.get('/jobs/search', requireAuth, jobSearchLimiter, async (req: AuthenticatedRequest, res) => {
   const userId = req.user!.id;
   const query = cleanString(req.query.q, 160);
   const location = cleanString(req.query.location, 100);
@@ -777,7 +786,7 @@ router.delete('/resumes/:id', requireAuth, (req: AuthenticatedRequest, res) => {
   res.json({ ok: true });
 });
 
-router.post('/resumes/builder/assist', requireAuth, async (req: AuthenticatedRequest, res) => {
+router.post('/resumes/builder/assist', requireAuth, resumeBuilderAssistLimiter, async (req: AuthenticatedRequest, res) => {
   const action = cleanString(req.body?.action, 40) as
     | 'summary'
     | 'project_description'
@@ -803,7 +812,7 @@ router.post('/resumes/builder/assist', requireAuth, async (req: AuthenticatedReq
   }
 });
 
-router.post('/resumes/analyze', requireAuth, upload.single('file'), async (req: AuthenticatedRequest, res) => {
+router.post('/resumes/analyze', requireAuth, resumeAnalysisLimiter, upload.single('file'), async (req: AuthenticatedRequest, res) => {
   const userId = req.user!.id;
   const targetRole = cleanString(req.body?.target_role, 120);
   const jobDescription = cleanString(req.body?.job_description, 10000);
@@ -915,7 +924,7 @@ router.get('/companies', requireAuth, (req: AuthenticatedRequest, res) => {
   res.json({ companies });
 });
 
-router.post('/companies/research', requireAuth, async (req: AuthenticatedRequest, res) => {
+router.post('/companies/research', requireAuth, companyResearchLimiter, async (req: AuthenticatedRequest, res) => {
   const userId = req.user!.id;
   const companyName = cleanString(req.body?.company_name, 120);
 
@@ -959,7 +968,7 @@ router.get('/interviews', requireAuth, (req: AuthenticatedRequest, res) => {
   res.json({ sessions: rows.map(formatInterviewSession) });
 });
 
-router.post('/interviews/sessions', requireAuth, async (req: AuthenticatedRequest, res) => {
+router.post('/interviews/sessions', requireAuth, interviewAiLimiter, async (req: AuthenticatedRequest, res) => {
   const userId = req.user!.id;
   const targetRole = cleanString(req.body?.target_role, 120);
   const company = cleanString(req.body?.company, 120);
@@ -1008,7 +1017,7 @@ router.post('/interviews/sessions', requireAuth, async (req: AuthenticatedReques
   }
 });
 
-router.post('/interviews/sessions/:id/next', requireAuth, async (req: AuthenticatedRequest, res) => {
+router.post('/interviews/sessions/:id/next', requireAuth, interviewAiLimiter, async (req: AuthenticatedRequest, res) => {
   const userId = req.user!.id;
   const sessionId = Number(req.params.id);
   const sessionRow = db
@@ -1050,7 +1059,7 @@ router.post('/interviews/sessions/:id/next', requireAuth, async (req: Authentica
   }
 });
 
-router.post('/interviews/questions/:id/answer', requireAuth, async (req: AuthenticatedRequest, res) => {
+router.post('/interviews/questions/:id/answer', requireAuth, interviewAiLimiter, async (req: AuthenticatedRequest, res) => {
   const userId = req.user!.id;
   const questionId = Number(req.params.id);
   const userAnswer = cleanString(req.body?.answer, 8000);
@@ -1143,7 +1152,7 @@ router.get('/roadmaps', requireAuth, (req: AuthenticatedRequest, res) => {
   res.json({ roadmaps: rows.map(formatRoadmap) });
 });
 
-router.post('/roadmaps/generate', requireAuth, async (req: AuthenticatedRequest, res) => {
+router.post('/roadmaps/generate', requireAuth, roadmapGenerateLimiter, async (req: AuthenticatedRequest, res) => {
   const userId = req.user!.id;
   const targetRole = cleanString(req.body?.target_role, 120);
   const education = cleanString(req.body?.education, 240);
@@ -1366,7 +1375,7 @@ router.get('/assistant/messages', requireAuth, (req: AuthenticatedRequest, res) 
   });
 });
 
-router.post('/assistant/chat', requireAuth, async (req: AuthenticatedRequest, res) => {
+router.post('/assistant/chat', requireAuth, assistantChatLimiter, async (req: AuthenticatedRequest, res) => {
   const userId = req.user!.id;
   const message = cleanString(req.body?.message, 3000);
   if (!message) {

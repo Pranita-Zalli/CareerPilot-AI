@@ -1183,7 +1183,7 @@ export default function ResumeBuilderView({
                   </button>
                 </div>
                 {data.certifications.map((cert, idx) => (
-                  <div key={cert.id} className="grid grid-cols-3 gap-2">
+                  <div key={cert.id} className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 gap-2">
                     <input
                       placeholder="Certification Name"
                       value={cert.name}

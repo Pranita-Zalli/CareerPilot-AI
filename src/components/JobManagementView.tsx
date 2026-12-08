@@ -433,13 +433,13 @@ export default function JobManagementView({ onDataChanged }: JobManagementViewPr
           )}
         </div>
       ) : viewMode === 'kanban' ? (
-        <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-4 gap-4">
+        <div className="flex gap-3 overflow-x-auto pb-3 snap-x snap-mandatory -mx-1 px-1 md:mx-0 md:px-0 md:pb-0 md:grid md:grid-cols-2 xl:grid-cols-4 md:gap-4 md:overflow-visible">
           {APPLICATION_STATUSES.map((status) => {
             const items = filtered.filter((a) => a.status === status);
             return (
               <div
                 key={status}
-                className="p-4 rounded-2xl bg-white dark:bg-[#131B2E] border border-[#E5E9F2] dark:border-white/10 space-y-3"
+                className="w-[260px] max-w-[82vw] shrink-0 snap-start md:w-auto md:max-w-none p-4 rounded-2xl bg-white dark:bg-[#131B2E] border border-[#E5E9F2] dark:border-white/10 space-y-3"
               >
                 <div className="flex items-center justify-between pb-2 border-b border-[#E5E9F2] dark:border-white/10">
                   <h3 className={`text-xs font-bold ${STATUS_TEXT_COLOR[status]}`}>{status}</h3>
