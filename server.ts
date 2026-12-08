@@ -9,7 +9,8 @@ import { verifyCsrfProtection } from './server/auth';
 import { createSecurityHeadersMiddleware, trustedCorsMiddleware } from './server/middleware/security';
 import './server/db';
 
-const PORT = 3000;
+// const PORT = 3000;
+const PORT = Number(process.env.PORT) || 3000;
 const isProd = process.env.NODE_ENV === 'production';
 
 function parseTrustProxyHops(): number {
