@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   Play,
   Send,
@@ -7,6 +7,8 @@ import {
   Sparkles,
   CheckCircle2,
   BookOpen,
+  Loader2,
+  RefreshCw,
 } from 'lucide-react';
 import { apiRequest } from '../lib/api';
 import type { InterviewSession, UserProfile } from '../types/career';
@@ -44,6 +46,9 @@ export default function InterviewPrepView({ profile, onDataChanged }: InterviewP
   const [submitting, setSubmitting] = useState(false);
   const [loadingNext, setLoadingNext] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [lastFailedAction, setLastFailedAction] = useState<'start' | 'evaluate' | 'next' | null>(null);
+  const inFlightRef = useRef(false);
+  const isBusy = starting || submitting || loadingNext;
 
   async function loadSessions() {
     try {
@@ -70,10 +75,17 @@ export default function InterviewPrepView({ profile, onDataChanged }: InterviewP
     setShowSample(false);
   }, [currentQuestion?.id, currentQuestion?.user_answer]);
 
-  async function handleStartSession(e: React.FormEvent) {
-    e.preventDefault();
+  async function startSessionRequest() {
+    if (inFlightRef.current) return;
+    if (!targetRole.trim()) {
+      setError('Please enter a target role before starting a session.');
+      setLastFailedAction(null);
+      return;
+    }
+    inFlightRef.current = true;
     setStarting(true);
     setError(null);
+    setLastFailedAction(null);
     try {
       const res = await apiRequest<{ session: InterviewSession }>('/interviews/sessions', {
         method: 'POST',
@@ -91,17 +103,34 @@ export default function InterviewPrepView({ profile, onDataChanged }: InterviewP
       setAnswerDraft('');
       onDataChanged();
     } catch (err: unknown) {
-      setError(err instanceof Error ? err.message : 'Unable to start interview session.');
+      setError(
+        err instanceof Error
+          ? err.message
+          : 'Unable to start interview session right now. Please try again.'
+      );
+      setLastFailedAction('start');
     } finally {
+      inFlightRef.current = false;
       setStarting(false);
     }
   }
 
-  async function handleEvaluateAnswer(e: React.FormEvent) {
+  async function handleStartSession(e: React.FormEvent) {
     e.preventDefault();
-    if (!currentQuestion || !activeSession) return;
+    await startSessionRequest();
+  }
+
+  async function evaluateAnswerRequest() {
+    if (inFlightRef.current || !currentQuestion || !activeSession) return;
+    if (answerDraft.trim().length < 10) {
+      setError('Please write at least 10 characters before submitting your answer.');
+      setLastFailedAction(null);
+      return;
+    }
+    inFlightRef.current = true;
     setSubmitting(true);
     setError(null);
+    setLastFailedAction(null);
     try {
       const res = await apiRequest<{ session: InterviewSession }>(
         `/interviews/questions/${currentQuestion.id}/answer`,
@@ -114,16 +143,29 @@ export default function InterviewPrepView({ profile, onDataChanged }: InterviewP
       setSessions((prev) => prev.map((s) => (s.id === res.session.id ? res.session : s)));
       onDataChanged();
     } catch (err: unknown) {
-      setError(err instanceof Error ? err.message : 'Unable to evaluate answer.');
+      setError(
+        err instanceof Error
+          ? err.message
+          : 'Unable to evaluate your answer right now. Please try again.'
+      );
+      setLastFailedAction('evaluate');
     } finally {
+      inFlightRef.current = false;
       setSubmitting(false);
     }
   }
 
+  async function handleEvaluateAnswer(e: React.FormEvent) {
+    e.preventDefault();
+    await evaluateAnswerRequest();
+  }
+
   async function handleNextQuestion() {
-    if (!activeSession) return;
+    if (inFlightRef.current || !activeSession) return;
+    inFlightRef.current = true;
     setLoadingNext(true);
     setError(null);
+    setLastFailedAction(null);
     try {
       const res = await apiRequest<{ session: InterviewSession }>(
         `/interviews/sessions/${activeSession.id}/next`,
@@ -135,9 +177,26 @@ export default function InterviewPrepView({ profile, onDataChanged }: InterviewP
       setAnswerDraft('');
       setShowSample(false);
     } catch (err: unknown) {
-      setError(err instanceof Error ? err.message : 'Could not generate next question.');
+      setError(
+        err instanceof Error
+          ? err.message
+          : 'Could not generate the next question right now. Please try again.'
+      );
+      setLastFailedAction('next');
     } finally {
+      inFlightRef.current = false;
       setLoadingNext(false);
+    }
+  }
+
+  function handleRetryLastAction() {
+    if (isBusy) return;
+    if (lastFailedAction === 'start') {
+      void startSessionRequest();
+    } else if (lastFailedAction === 'evaluate') {
+      void evaluateAnswerRequest();
+    } else if (lastFailedAction === 'next') {
+      void handleNextQuestion();
     }
   }
 
@@ -166,8 +225,22 @@ export default function InterviewPrepView({ profile, onDataChanged }: InterviewP
       </div>
 
       {error && (
-        <div className="p-3.5 rounded-xl bg-[#FF7185]/10 border border-[#FF7185]/30 text-xs text-[#D63354] dark:text-[#FF7185]">
-          {error}
+        <div
+          role="alert"
+          className="p-3.5 rounded-xl bg-[#FF7185]/10 border border-[#FF7185]/30 text-xs text-[#D63354] dark:text-[#FF7185] flex flex-col sm:flex-row sm:items-center justify-between gap-3"
+        >
+          <span>{error}</span>
+          {lastFailedAction && (
+            <button
+              type="button"
+              disabled={isBusy}
+              onClick={handleRetryLastAction}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold bg-white dark:bg-[#131B2E] text-[#182238] dark:text-[#F4F6FF] border border-[#E5E9F2] dark:border-white/10 hover:opacity-90 disabled:opacity-50 cursor-pointer shrink-0"
+            >
+              <RefreshCw className={`w-3.5 h-3.5 ${isBusy ? 'animate-spin' : ''}`} />
+              <span>Retry</span>
+            </button>
+          )}
         </div>
       )}
 
@@ -258,10 +331,10 @@ export default function InterviewPrepView({ profile, onDataChanged }: InterviewP
 
             <button
               type="submit"
-              disabled={starting}
+              disabled={isBusy}
               className="w-full py-2.5 px-4 rounded-xl text-sm font-semibold text-white cp-btn-primary hover:opacity-95 disabled:opacity-50 inline-flex items-center justify-center gap-2 cursor-pointer"
             >
-              <Play className="w-4 h-4" />
+              {starting ? <Loader2 className="w-4 h-4 animate-spin" /> : <Play className="w-4 h-4" />}
               <span>{starting ? 'Generating Question...' : 'Start Practice Session'}</span>
             </button>
           </form>
@@ -367,11 +440,15 @@ export default function InterviewPrepView({ profile, onDataChanged }: InterviewP
                   ))}
                   <button
                     type="button"
-                    disabled={loadingNext}
+                    disabled={isBusy}
                     onClick={handleNextQuestion}
-                    className="inline-flex items-center gap-1 px-3 h-8 rounded-lg text-xs font-semibold bg-[#EEF1F8] dark:bg-[#1B2640] hover:border-[#7865F5]/40 cursor-pointer"
+                    className="inline-flex items-center gap-1 px-3 h-8 rounded-lg text-xs font-semibold bg-[#EEF1F8] dark:bg-[#1B2640] hover:border-[#7865F5]/40 disabled:opacity-50 cursor-pointer"
                   >
-                    <Plus className="w-3.5 h-3.5" />
+                    {loadingNext ? (
+                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                    ) : (
+                      <Plus className="w-3.5 h-3.5" />
+                    )}
                     <span>{loadingNext ? 'Generating...' : 'Next Question'}</span>
                   </button>
                 </div>
@@ -405,10 +482,14 @@ export default function InterviewPrepView({ profile, onDataChanged }: InterviewP
                   </span>
                   <button
                     type="submit"
-                    disabled={submitting || answerDraft.trim().length < 10}
+                    disabled={isBusy || answerDraft.trim().length < 10}
                     className="inline-flex items-center gap-2 px-5 py-2.5 rounded-xl text-xs sm:text-sm font-semibold text-white cp-btn-primary hover:opacity-95 disabled:opacity-50 cursor-pointer"
                   >
-                    <Send className="w-4 h-4" />
+                    {submitting ? (
+                      <Loader2 className="w-4 h-4 animate-spin" />
+                    ) : (
+                      <Send className="w-4 h-4" />
+                    )}
                     <span>
                       {submitting
                         ? 'Evaluating Answer...'

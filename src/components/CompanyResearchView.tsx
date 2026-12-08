@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   Search,
   Globe,
@@ -29,6 +29,7 @@ export default function CompanyResearchView({ initialCompany }: CompanyResearchV
   const [activeSearchName, setActiveSearchName] = useState<string>('');
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const inFlightRef = useRef(false);
 
   async function loadHistory() {
     try {
@@ -54,6 +55,7 @@ export default function CompanyResearchView({ initialCompany }: CompanyResearchV
   }, [initialCompany]);
 
   async function runCompanyResearch(companyInput: string) {
+    if (inFlightRef.current) return;
     const trimmed = companyInput.trim();
     if (!trimmed) {
       setError('Please enter a company name before clicking Research Company.');
@@ -64,6 +66,7 @@ export default function CompanyResearchView({ initialCompany }: CompanyResearchV
       return;
     }
 
+    inFlightRef.current = true;
     setLoading(true);
     setError(null);
     setActiveSearchName(trimmed);
@@ -77,6 +80,9 @@ export default function CompanyResearchView({ initialCompany }: CompanyResearchV
         method: 'POST',
         body: { company_name: trimmed },
       });
+      if (!res.company || !res.company.company_name) {
+        throw new Error('No company details were returned. Please try again.');
+      }
       setSelected(res.company);
       setHistory((prev) => [res.company, ...prev.filter((c) => c.id !== res.company.id)]);
     } catch (err: unknown) {
@@ -87,6 +93,7 @@ export default function CompanyResearchView({ initialCompany }: CompanyResearchV
           : 'Unable to research this company right now. Please try again.'
       );
     } finally {
+      inFlightRef.current = false;
       setLoading(false);
     }
   }
@@ -118,6 +125,12 @@ export default function CompanyResearchView({ initialCompany }: CompanyResearchV
   const openings = selected?.hiring_opportunities?.current_openings ?? [];
   const suggestedFresherRoles = selected?.hiring_opportunities?.suggested_fresher_roles ?? [];
   const hiringRequiredSkills = selected?.hiring_opportunities?.required_skills ?? [];
+  const products = selected?.products ?? [];
+  const recentNews = selected?.recent_news ?? [];
+  const sources = selected?.sources ?? [];
+  const commonlyRequestedSkills = selected?.ai_insights?.commonly_requested_skills ?? [];
+  const interviewPrepTopics = selected?.ai_insights?.interview_prep_topics ?? [];
+  const recruitmentSignals = selected?.ai_insights?.recruitment_signals ?? [];
 
   return (
     <div className="space-y-6">
@@ -330,9 +343,7 @@ export default function CompanyResearchView({ initialCompany }: CompanyResearchV
                       Main Products
                     </p>
                     <p className="text-sm">
-                      {selected.products.length > 0
-                        ? selected.products.join(' · ')
-                        : 'Not publicly verified'}
+                      {products.length > 0 ? products.join(' · ') : 'Not publicly verified'}
                     </p>
                   </div>
                   <div>
@@ -386,8 +397,7 @@ export default function CompanyResearchView({ initialCompany }: CompanyResearchV
                     <p className="text-sm">
                       {importantSkills.length > 0
                         ? importantSkills.join(' · ')
-                        : selected.ai_insights.commonly_requested_skills.join(' · ') ||
-                          'Not publicly verified'}
+                        : commonlyRequestedSkills.join(' · ') || 'Not publicly verified'}
                     </p>
                   </div>
                 </div>
@@ -404,7 +414,7 @@ export default function CompanyResearchView({ initialCompany }: CompanyResearchV
                       </p>
                       <p className="text-sm leading-relaxed">
                         {selected.company_culture?.work_environment ||
-                          selected.ai_insights.culture_summary ||
+                          selected.ai_insights?.culture_summary ||
                           'Not publicly verified'}
                       </p>
                     </div>
@@ -529,15 +539,15 @@ export default function CompanyResearchView({ initialCompany }: CompanyResearchV
                     </p>
                     <ul className="space-y-1.5 text-xs leading-relaxed text-[#182238] dark:text-[#F4F6FF]/90 list-disc pl-4">
                       {(
-                        selected.ai_insights.skills_to_learn &&
+                        selected.ai_insights?.skills_to_learn &&
                         selected.ai_insights.skills_to_learn.length > 0
                           ? selected.ai_insights.skills_to_learn
-                          : selected.ai_insights.commonly_requested_skills
+                          : commonlyRequestedSkills
                       ).map((sk, i) => (
                         <li key={i}>{sk}</li>
                       ))}
                     </ul>
-                    {selected.ai_insights.technologies_to_practice &&
+                    {selected.ai_insights?.technologies_to_practice &&
                       selected.ai_insights.technologies_to_practice.length > 0 && (
                         <p className="text-xs text-[#66758D] dark:text-[#9AA8C0] pt-1">
                           <span className="font-semibold text-[#182238] dark:text-[#F4F6FF]">
@@ -553,11 +563,11 @@ export default function CompanyResearchView({ initialCompany }: CompanyResearchV
                       Interview & Preparation Topics
                     </p>
                     <ul className="space-y-1.5 text-xs leading-relaxed text-[#182238] dark:text-[#F4F6FF]/90 list-disc pl-4">
-                      {selected.ai_insights.interview_prep_topics.map((topic, i) => (
+                      {interviewPrepTopics.map((topic, i) => (
                         <li key={i}>{topic}</li>
                       ))}
                     </ul>
-                    {selected.ai_insights.preparation_topics &&
+                    {selected.ai_insights?.preparation_topics &&
                       selected.ai_insights.preparation_topics.length > 0 && (
                         <p className="text-xs text-[#66758D] dark:text-[#9AA8C0] pt-1">
                           <span className="font-semibold text-[#182238] dark:text-[#F4F6FF]">
@@ -574,10 +584,10 @@ export default function CompanyResearchView({ initialCompany }: CompanyResearchV
                     </p>
                     <ul className="space-y-1.5 text-xs leading-relaxed text-[#182238] dark:text-[#F4F6FF]/90 list-disc pl-4">
                       {(
-                        selected.ai_insights.fresher_application_tips &&
+                        selected.ai_insights?.fresher_application_tips &&
                         selected.ai_insights.fresher_application_tips.length > 0
                           ? selected.ai_insights.fresher_application_tips
-                          : selected.ai_insights.recruitment_signals
+                          : recruitmentSignals
                       ).map((tip, i) => (
                         <li key={i}>{tip}</li>
                       ))}
@@ -593,13 +603,13 @@ export default function CompanyResearchView({ initialCompany }: CompanyResearchV
                     <Newspaper className="w-4 h-4 text-[#38D9F5]" />
                     <h4 className="text-sm font-semibold">Recent Company News</h4>
                   </div>
-                  {selected.recent_news.length === 0 ? (
+                  {recentNews.length === 0 ? (
                     <p className="text-xs text-[#66758D] dark:text-[#9AA8C0]">
                       No recent news articles could be verified for this query.
                     </p>
                   ) : (
                     <div className="divide-y divide-[#E5E9F2] dark:divide-white/10">
-                      {selected.recent_news.map((item, idx) => (
+                      {recentNews.map((item, idx) => (
                         <div key={idx} className="py-2.5 space-y-1">
                           {isSafeExternalUrl(item.url) ? (
                             <a
@@ -630,22 +640,26 @@ export default function CompanyResearchView({ initialCompany }: CompanyResearchV
 
                 <div className="p-5 rounded-2xl bg-white dark:bg-[#131B2E] border border-[#E5E9F2] dark:border-white/10 space-y-3">
                   <h4 className="text-sm font-semibold">Verified Source Links</h4>
-                  {selected.sources.length === 0 ? (
+                  {sources.length === 0 ? (
                     <p className="text-xs text-[#66758D] dark:text-[#9AA8C0]">
                       No external source links were returned for this query.
                     </p>
                   ) : (
                     <div className="divide-y divide-[#E5E9F2] dark:divide-white/10">
-                      {selected.sources.map((src, idx) => (
+                      {sources.map((src, idx) => (
                         <div key={idx} className="py-2 flex items-center justify-between gap-2 text-xs">
-                          <a
-                            href={src.url}
-                            target="_blank"
-                            rel="noopener noreferrer"
-                            className="text-[#6653E8] dark:text-[#38D9F5] hover:underline truncate"
-                          >
-                            {src.title}
-                          </a>
+                          {isSafeExternalUrl(src.url) ? (
+                            <a
+                              href={src.url}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              className="text-[#6653E8] dark:text-[#38D9F5] hover:underline truncate"
+                            >
+                              {src.title}
+                            </a>
+                          ) : (
+                            <span className="truncate">{src.title}</span>
+                          )}
                           <span className="text-[11px] text-[#66758D] dark:text-[#9AA8C0] shrink-0">
                             {src.provider}
                             {src.date ? ` · ${src.date}` : ''}

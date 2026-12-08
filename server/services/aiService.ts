@@ -1,12 +1,35 @@
 import { GoogleGenAI, Type, ThinkingLevel } from '@google/genai';
 
 const DEFAULT_MODEL = 'gemini-4-hydrogen';
+const FALLBACK_MODEL = 'gemini-3.1-flash-lite';
+
+export class AiServiceError extends Error {
+  statusCode: number;
+  retryable: boolean;
+  constructor(message: string, statusCode = 502, retryable = true) {
+    super(message);
+    this.name = 'AiServiceError';
+    this.statusCode = statusCode;
+    this.retryable = retryable;
+  }
+}
+
+export interface RetryOptions {
+  maxRetries?: number;
+  baseDelayMs?: number;
+  maxDelayMs?: number;
+  formatError?: boolean;
+  sleepFn?: (ms: number) => Promise<void>;
+  onRetry?: (info: { attempt: number; delayMs: number; error: unknown }) => void;
+}
 
 function getGeminiClient(): GoogleGenAI {
   const apiKey = process.env.GEMINI_API_KEY?.trim();
   if (!apiKey || apiKey === 'MY_GEMINI_API_KEY') {
-    throw new Error(
-      'Google Gemini API key is not configured. Please verify GEMINI_API_KEY in Settings > Secrets.'
+    throw new AiServiceError(
+      'Google Gemini API key is not configured. Please verify GEMINI_API_KEY in Settings > Secrets.',
+      503,
+      false
     );
   }
   return new GoogleGenAI({
@@ -28,38 +51,231 @@ export function isGroqConfigured(): boolean {
   return Boolean(process.env.GROQ_API_KEY?.trim());
 }
 
-async function withRetry<T>(fn: () => Promise<T>, retries = 2): Promise<T> {
+export function extractErrorStatus(err: unknown): number | null {
+  if (err && typeof err === 'object') {
+    const rec = err as Record<string, unknown>;
+    for (const key of ['status', 'statusCode', 'code']) {
+      const val = rec[key];
+      if (typeof val === 'number' && val >= 100 && val <= 599) return val;
+    }
+    if (rec.error && typeof rec.error === 'object') {
+      const nestedCode = (rec.error as Record<string, unknown>).code;
+      if (typeof nestedCode === 'number' && nestedCode >= 100 && nestedCode <= 599) {
+        return nestedCode;
+      }
+    }
+  }
+  const msg = err instanceof Error ? err.message : String(err ?? '');
+  const match = msg.match(/\b(400|401|403|404|422|429|500|502|503|504)\b/);
+  return match ? Number(match[1]) : null;
+}
+
+export function isPermanentAiError(err: unknown): boolean {
+  if (err instanceof AiServiceError && !err.retryable) return true;
+  const status = extractErrorStatus(err);
+  if (status === 400 || status === 401 || status === 403 || status === 404 || status === 422) {
+    return true;
+  }
+  const msg = (err instanceof Error ? err.message : String(err ?? '')).toLowerCase();
+  return (
+    msg.includes('api_key_invalid') ||
+    msg.includes('api key not valid') ||
+    msg.includes('invalid api key') ||
+    msg.includes('permission_denied') ||
+    msg.includes('unauthenticated') ||
+    msg.includes('invalid_argument') ||
+    msg.includes('not_found') ||
+    msg.includes('failed_precondition') ||
+    msg.includes('not configured')
+  );
+}
+
+export function isTransientAiError(err: unknown): boolean {
+  if (isPermanentAiError(err)) return false;
+  const status = extractErrorStatus(err);
+  if (status === 429 || status === 500 || status === 502 || status === 503 || status === 504) {
+    return true;
+  }
+  const msg = (err instanceof Error ? err.message : String(err ?? '')).toLowerCase();
+  return (
+    msg.includes('unavailable') ||
+    msg.includes('high demand') ||
+    msg.includes('overloaded') ||
+    msg.includes('resource_exhausted') ||
+    msg.includes('rate limit') ||
+    msg.includes('internal') ||
+    msg.includes('deadline_exceeded') ||
+    msg.includes('timed out') ||
+    msg.includes('timeout') ||
+    msg.includes('econnreset') ||
+    msg.includes('etimedout') ||
+    msg.includes('eai_again') ||
+    msg.includes('socket hang up') ||
+    msg.includes('fetch failed') ||
+    msg.includes('temporarily unavailable')
+  );
+}
+
+export async function withPromiseTimeout<T>(
+  promise: Promise<T>,
+  timeoutMs: number,
+  label: string
+): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      promise,
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(
+          () => reject(new Error(`${label} timed out after ${timeoutMs}ms`)),
+          timeoutMs
+        );
+      }),
+    ]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
+async function withRetry<T>(
+  fn: () => Promise<T>,
+  optionsOrRetries: number | RetryOptions = {}
+): Promise<T> {
+  const opts: RetryOptions =
+    typeof optionsOrRetries === 'number' ? { maxRetries: optionsOrRetries } : optionsOrRetries;
+  const maxRetries = Math.max(0, Math.min(opts.maxRetries ?? 3, 3));
+  const baseDelayMs = opts.baseDelayMs ?? 1000;
+  const maxDelayMs = opts.maxDelayMs ?? 8000;
+  const shouldFormat = opts.formatError ?? true;
+  const sleep = opts.sleepFn ?? ((ms: number) => new Promise<void>((r) => setTimeout(r, ms)));
+
   let lastError: unknown;
-  for (let attempt = 0; attempt <= retries; attempt++) {
+  for (let attempt = 0; attempt <= maxRetries; attempt++) {
     try {
       return await fn();
     } catch (err: unknown) {
       lastError = err;
-      const msg = err instanceof Error ? err.message : String(err);
-      const isTransient = msg.includes('503') || msg.includes('429') || msg.includes('ECONNRESET');
-      if (!isTransient || attempt === retries) break;
-      await new Promise((r) => setTimeout(r, 600 * Math.pow(2, attempt)));
+      if (!isTransientAiError(err) || attempt === maxRetries) {
+        break;
+      }
+      const jitter = Math.floor(Math.random() * 250);
+      const delayMs = Math.min(maxDelayMs, baseDelayMs * Math.pow(2, attempt) + jitter);
+      opts.onRetry?.({ attempt: attempt + 1, delayMs, error: err });
+      await sleep(delayMs);
     }
   }
-  throw formatAiError(lastError);
+  throw shouldFormat ? formatAiError(lastError) : lastError;
 }
 
-export function formatAiError(err: unknown): Error {
-  const msg = err instanceof Error ? err.message : String(err);
-  if (msg.includes('API_KEY_INVALID') || msg.includes('PERMISSION_DENIED') || msg.includes('403')) {
-    return new Error(
-      'Gemini API authentication failed. Please verify your API key in Settings > Secrets.'
+export function formatAiError(err: unknown): AiServiceError {
+  if (err instanceof AiServiceError) return err;
+  const status = extractErrorStatus(err);
+  const msg = err instanceof Error ? err.message : String(err ?? '');
+  const lower = msg.toLowerCase();
+
+  if (lower.includes('not configured')) {
+    return new AiServiceError(msg, 503, false);
+  }
+  if (
+    status === 401 ||
+    status === 403 ||
+    lower.includes('api_key_invalid') ||
+    lower.includes('api key not valid') ||
+    lower.includes('permission_denied') ||
+    lower.includes('unauthenticated')
+  ) {
+    return new AiServiceError(
+      'Gemini API authentication failed. Please verify your API key in Settings > Secrets.',
+      502,
+      false
     );
   }
-  if (msg.includes('RESOURCE_EXHAUSTED') || msg.includes('429')) {
-    return new Error(
-      'AI rate limit or quota reached. Please wait a moment and try again, or check your quota in Settings > Secrets.'
+  if (status === 400 || lower.includes('invalid_argument')) {
+    return new AiServiceError(
+      'The AI request could not be processed due to an invalid input format. Please adjust your input and try again.',
+      400,
+      false
     );
   }
-  if (msg.includes('not configured')) {
-    return new Error(msg);
+  if (status === 429 || lower.includes('resource_exhausted') || lower.includes('rate limit')) {
+    return new AiServiceError(
+      'The AI service is temporarily rate-limited. Please wait a moment and try again.',
+      429,
+      true
+    );
   }
-  return new Error(`AI request failed: ${msg.slice(0, 240)}`);
+  if (
+    status === 503 ||
+    lower.includes('unavailable') ||
+    lower.includes('high demand') ||
+    lower.includes('overloaded')
+  ) {
+    return new AiServiceError(
+      'The AI model is temporarily experiencing high demand. Please wait a few seconds and try again.',
+      503,
+      true
+    );
+  }
+  if (
+    status === 500 ||
+    status === 502 ||
+    status === 504 ||
+    lower.includes('internal') ||
+    lower.includes('deadline_exceeded') ||
+    lower.includes('timed out') ||
+    lower.includes('timeout') ||
+    lower.includes('econnreset') ||
+    lower.includes('fetch failed')
+  ) {
+    return new AiServiceError(
+      'The AI service encountered a temporary delay or interruption. Please try again in a moment.',
+      503,
+      true
+    );
+  }
+  return new AiServiceError(
+    'Unable to complete the AI request right now. Please try again in a moment.',
+    502,
+    true
+  );
+}
+
+async function generateWithRetryAndFallback<T>(
+  runForModel: (model: string, thinkingLevel: ThinkingLevel) => Promise<T>,
+  options: { timeoutMs?: number; maxRetries?: number } = {}
+): Promise<T> {
+  const timeoutMs = options.timeoutMs ?? 35000;
+  const maxRetries = options.maxRetries ?? 3;
+
+  try {
+    return await withRetry(
+      () =>
+        withPromiseTimeout(
+          runForModel(DEFAULT_MODEL, ThinkingLevel.LOW),
+          timeoutMs,
+          `Gemini (${DEFAULT_MODEL})`
+        ),
+      { maxRetries, formatError: false }
+    );
+  } catch (primaryErr: unknown) {
+    // Only fall back to lite model on transient availability/timeout errors, never on permanent errors
+    if (isPermanentAiError(primaryErr) || !isTransientAiError(primaryErr)) {
+      throw formatAiError(primaryErr);
+    }
+    try {
+      return await withRetry(
+        () =>
+          withPromiseTimeout(
+            runForModel(FALLBACK_MODEL, ThinkingLevel.MINIMAL),
+            timeoutMs,
+            `Gemini (${FALLBACK_MODEL})`
+          ),
+        { maxRetries: 1, baseDelayMs: 1000, formatError: false }
+      );
+    } catch (fallbackErr: unknown) {
+      throw formatAiError(fallbackErr);
+    }
+  }
 }
 
 async function callGroqJson<T>(systemPrompt: string, userPrompt: string): Promise<T | null> {
@@ -259,13 +475,13 @@ export async function generateInterviewQuestionWithAI(params: {
   }
 
   const ai = getGeminiClient();
-  const response = await withRetry(() =>
+  const response = await generateWithRetryAndFallback((model, thinkingLevel) =>
     ai.models.generateContent({
-      model: DEFAULT_MODEL,
+      model,
       contents: userPrompt,
       config: {
         systemInstruction: systemPrompt,
-        thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+        thinkingConfig: { thinkingLevel },
         responseMimeType: 'application/json',
         responseSchema: {
           type: Type.OBJECT,
@@ -283,6 +499,13 @@ export async function generateInterviewQuestionWithAI(params: {
     question_text: string;
     category: string;
   };
+  if (!parsed.question_text?.trim()) {
+    throw new AiServiceError(
+      'Unable to generate an interview question right now. Please try again.',
+      502,
+      true
+    );
+  }
   return { ...parsed, provider: 'Gemini' };
 }
 
@@ -324,13 +547,13 @@ export async function evaluateInterviewAnswerWithAI(params: {
   }
 
   const ai = getGeminiClient();
-  const response = await withRetry(() =>
+  const response = await generateWithRetryAndFallback((model, thinkingLevel) =>
     ai.models.generateContent({
-      model: DEFAULT_MODEL,
+      model,
       contents: userPrompt,
       config: {
         systemInstruction: systemPrompt,
-        thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+        thinkingConfig: { thinkingLevel },
         responseMimeType: 'application/json',
         responseSchema: {
           type: Type.OBJECT,
@@ -483,4 +706,11 @@ export async function chatCareerAssistantWithAI(params: {
   };
 }
 
-export { getGeminiClient, DEFAULT_MODEL, withRetry, callGroqJson };
+export {
+  getGeminiClient,
+  DEFAULT_MODEL,
+  FALLBACK_MODEL,
+  withRetry,
+  generateWithRetryAndFallback,
+  callGroqJson,
+};

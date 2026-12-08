@@ -2,14 +2,19 @@ import { ThinkingLevel } from '@google/genai';
 import {
   getGeminiClient,
   DEFAULT_MODEL,
+  FALLBACK_MODEL,
   callGroqJson,
   formatAiError,
   isGeminiConfigured,
   isGroqConfigured,
+  isPermanentAiError,
+  isTransientAiError,
+  withPromiseTimeout,
+  withRetry,
 } from './aiService';
 import { TtlCache, sanitizeHttpUrl } from '../utils/cache';
 
-const FAST_GEMINI_FALLBACK_MODEL = 'gemini-3.1-flash-lite';
+const FAST_GEMINI_FALLBACK_MODEL = FALLBACK_MODEL;
 
 export interface CompanyOpening {
   title: string;
@@ -116,17 +121,7 @@ async function fetchWithTimeout(url: string, timeoutMs = 10000): Promise<Respons
 }
 
 async function withTimeout<T>(promise: Promise<T>, timeoutMs: number, label: string): Promise<T> {
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  try {
-    return await Promise.race([
-      promise,
-      new Promise<never>((_, reject) => {
-        timer = setTimeout(() => reject(new Error(`${label} timed out after ${timeoutMs}ms`)), timeoutMs);
-      }),
-    ]);
-  } finally {
-    if (timer) clearTimeout(timer);
-  }
+  return withPromiseTimeout(promise, timeoutMs, label);
 }
 
 function parseAiJsonSafely(rawText: string | undefined | null): Record<string, unknown> {
@@ -407,41 +402,286 @@ STRICT RULES:
   }
 }`;
 
+function extractGroundingSources(
+  response: { candidates?: Array<{ groundingMetadata?: { groundingChunks?: Array<{ web?: { uri?: string; title?: string } }> } }> },
+  seenUrls: Set<string>
+): Array<{ title: string; url: string; date?: string; provider: string }> {
+  const added: Array<{ title: string; url: string; date?: string; provider: string }> = [];
+  const chunks = response.candidates?.[0]?.groundingMetadata?.groundingChunks ?? [];
+  for (const chunk of chunks) {
+    const uri = sanitizeHttpUrl(chunk.web?.uri);
+    if (uri && !seenUrls.has(uri)) {
+      seenUrls.add(uri);
+      added.push({
+        title: chunk.web?.title || uri,
+        url: uri,
+        provider: 'Google Search Grounding',
+      });
+    }
+  }
+  return added;
+}
+
+async function runSinglePassGroundedResearch(
+  companyName: string,
+  seenUrls: Set<string>
+): Promise<{
+  parsed: Record<string, unknown> | null;
+  groundedNotes: string;
+  sources: Array<{ title: string; url: string; date?: string; provider: string }>;
+  model: string;
+}> {
+  const ai = getGeminiClient();
+  const prompt = [
+    `Use Google Search to research the employer "${companyName}".`,
+    'Verify whether this is a real, publicly verifiable company. Gather official overview, industry, headquarters, year founded, official website, official careers page, company size, main products, services, business areas, verified technologies, culture, hiring trends, internship programs, and recent news with dates and real URLs.',
+    'If this is NOT a real, verifiable organization, set "company_found": false and explain in "not_found_reason".',
+    'Output ONLY a single valid JSON object matching the exact schema in your system instructions. Do not include markdown commentary outside the JSON.',
+  ].join('\n');
+
+  const attempts: Array<{ model: string; thinkingLevel: ThinkingLevel; timeoutMs: number; maxRetries: number }> = [
+    { model: DEFAULT_MODEL, thinkingLevel: ThinkingLevel.LOW, timeoutMs: 35000, maxRetries: 2 },
+    { model: FAST_GEMINI_FALLBACK_MODEL, thinkingLevel: ThinkingLevel.MINIMAL, timeoutMs: 30000, maxRetries: 1 },
+  ];
+
+  let lastError: unknown;
+  for (const cfg of attempts) {
+    try {
+      const response = await withRetry(
+        () =>
+          withTimeout(
+            ai.models.generateContent({
+              model: cfg.model,
+              contents: prompt,
+              config: {
+                systemInstruction: STRUCTURED_SYSTEM_INSTRUCTION,
+                tools: [{ googleSearch: {} }],
+                thinkingConfig: { thinkingLevel: cfg.thinkingLevel },
+              },
+            }),
+            cfg.timeoutMs,
+            `Gemini Google Search (${cfg.model})`
+          ),
+        { maxRetries: cfg.maxRetries, baseDelayMs: 1000, formatError: false }
+      );
+
+      const sources = extractGroundingSources(response, seenUrls);
+      const rawText = (response.text ?? '').trim();
+      if (!rawText) {
+        throw new Error(`Gemini Google Search (${cfg.model}) returned an empty response.`);
+      }
+
+      try {
+        const parsed = parseAiJsonSafely(rawText);
+        return { parsed, groundedNotes: rawText, sources, model: cfg.model };
+      } catch {
+        // Model returned prose instead of strict JSON; preserve grounded prose and sources for Step 3 structuring
+        return { parsed: null, groundedNotes: rawText, sources, model: cfg.model };
+      }
+    } catch (err: unknown) {
+      lastError = err;
+      if (isPermanentAiError(err)) {
+        throw err;
+      }
+    }
+  }
+
+  throw lastError;
+}
+
 async function structureWithGemini(
   prompt: string
 ): Promise<{ data: Record<string, unknown>; model: string }> {
   const ai = getGeminiClient();
-  const modelsToTry = [DEFAULT_MODEL, FAST_GEMINI_FALLBACK_MODEL];
+  const attempts: Array<{ model: string; thinkingLevel: ThinkingLevel; timeoutMs: number; maxRetries: number }> = [
+    { model: DEFAULT_MODEL, thinkingLevel: ThinkingLevel.LOW, timeoutMs: 35000, maxRetries: 2 },
+    { model: FAST_GEMINI_FALLBACK_MODEL, thinkingLevel: ThinkingLevel.MINIMAL, timeoutMs: 30000, maxRetries: 1 },
+  ];
   let lastError: unknown;
 
-  for (let i = 0; i < modelsToTry.length; i++) {
-    const model = modelsToTry[i];
-    const timeoutMs = i === 0 ? 9000 : 15000;
+  for (const cfg of attempts) {
     try {
-      const response = await withTimeout(
-        ai.models.generateContent({
-          model,
-          contents: prompt,
-          config: {
-            systemInstruction: STRUCTURED_SYSTEM_INSTRUCTION,
-            thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
-            responseMimeType: 'application/json',
-          },
-        }),
-        timeoutMs,
-        `Gemini (${model})`
+      const response = await withRetry(
+        () =>
+          withTimeout(
+            ai.models.generateContent({
+              model: cfg.model,
+              contents: prompt,
+              config: {
+                systemInstruction: STRUCTURED_SYSTEM_INSTRUCTION,
+                thinkingConfig: { thinkingLevel: cfg.thinkingLevel },
+                responseMimeType: 'application/json',
+              },
+            }),
+            cfg.timeoutMs,
+            `Gemini (${cfg.model})`
+          ),
+        { maxRetries: cfg.maxRetries, baseDelayMs: 1000, formatError: false }
       );
-      return { data: parseAiJsonSafely(response.text), model };
+      return { data: parseAiJsonSafely(response.text), model: cfg.model };
     } catch (err: unknown) {
       lastError = err;
-      const msg = err instanceof Error ? err.message : String(err);
-      if (msg.includes('API_KEY_INVALID') || msg.includes('PERMISSION_DENIED') || msg.includes('403')) {
+      if (isPermanentAiError(err)) {
         break;
       }
     }
   }
 
   throw lastError;
+}
+
+export function normalizeCompanyResearchPayload(
+  raw: Record<string, unknown>,
+  fallbackName = 'Unknown Company'
+): CompanyResearchPayload {
+  const cultureObj = (
+    raw.company_culture && typeof raw.company_culture === 'object' ? raw.company_culture : {}
+  ) as Record<string, unknown>;
+
+  const hiringObj = (
+    raw.hiring_opportunities && typeof raw.hiring_opportunities === 'object'
+      ? raw.hiring_opportunities
+      : {}
+  ) as Record<string, unknown>;
+
+  const aiInsightsObj = (
+    raw.ai_insights && typeof raw.ai_insights === 'object' ? raw.ai_insights : {}
+  ) as Record<string, unknown>;
+
+  const verifiedTech = toStringList(raw.verified_technologies, 12);
+  const inferredTech = toStringList(raw.ai_inferred_technologies, 12);
+  const existingStack = toStringList(raw.tech_stack, 15);
+  const mergedTechStack = Array.from(
+    new Set([...verifiedTech, ...inferredTech, ...existingStack])
+  ).slice(0, 15);
+
+  const sanitizedOpenings: CompanyOpening[] = Array.isArray(hiringObj.current_openings)
+    ? hiringObj.current_openings
+        .map((item: unknown) => {
+          const j = (item && typeof item === 'object' ? item : {}) as Record<string, unknown>;
+          return {
+            title: typeof j.title === 'string' ? j.title.trim() : '',
+            location: typeof j.location === 'string' && j.location.trim() ? j.location.trim() : 'See listing',
+            url: sanitizeHttpUrl(j.url),
+            posted_at: typeof j.posted_at === 'string' ? j.posted_at.trim() : '',
+            is_internship: Boolean(j.is_internship),
+          };
+        })
+        .filter((j) => j.title.length > 0)
+        .slice(0, 6)
+    : [];
+
+  const sanitizedNews = (Array.isArray(raw.recent_news) ? raw.recent_news : [])
+    .map((item: unknown) => {
+      const n = (item && typeof item === 'object' ? item : {}) as Record<string, unknown>;
+      return {
+        title: typeof n.title === 'string' && n.title.trim() ? n.title.trim() : '',
+        date: typeof n.date === 'string' && n.date.trim() ? n.date.trim() : 'Date not listed',
+        source: typeof n.source === 'string' && n.source.trim() ? n.source.trim() : 'Web',
+        url: sanitizeHttpUrl(n.url),
+        snippet: typeof n.snippet === 'string' ? n.snippet.trim() : '',
+      };
+    })
+    .filter((n) => n.title.length > 0)
+    .slice(0, 6);
+
+  const sanitizedSources = (Array.isArray(raw.sources) ? raw.sources : [])
+    .map((item: unknown) => {
+      const s = (item && typeof item === 'object' ? item : {}) as Record<string, unknown>;
+      const url = sanitizeHttpUrl(s.url);
+      if (!url) return null;
+      return {
+        title: typeof s.title === 'string' && s.title.trim() ? s.title.trim() : url,
+        url,
+        date: typeof s.date === 'string' && s.date.trim() ? s.date.trim() : undefined,
+        provider: typeof s.provider === 'string' && s.provider.trim() ? s.provider.trim() : 'Web',
+      };
+    })
+    .filter((s): s is NonNullable<typeof s> => s !== null)
+    .slice(0, 12);
+
+  return {
+    company_name:
+      typeof raw.company_name === 'string' && raw.company_name.trim()
+        ? raw.company_name.trim()
+        : fallbackName,
+    overview:
+      typeof raw.overview === 'string' && raw.overview.trim()
+        ? raw.overview.trim()
+        : 'Public overview was not available from search sources.',
+    industry:
+      typeof raw.industry === 'string' && raw.industry.trim()
+        ? raw.industry.trim()
+        : 'Not publicly verified',
+    headquarters:
+      typeof raw.headquarters === 'string' && raw.headquarters.trim()
+        ? raw.headquarters.trim()
+        : 'Not publicly verified',
+    year_founded:
+      typeof raw.year_founded === 'string' && raw.year_founded.trim()
+        ? raw.year_founded.trim()
+        : 'Not publicly verified',
+    website: sanitizeHttpUrl(raw.website),
+    career_page: sanitizeHttpUrl(raw.career_page),
+    company_size:
+      typeof raw.company_size === 'string' && raw.company_size.trim()
+        ? raw.company_size.trim()
+        : 'Not publicly verified',
+    products: toStringList(raw.products, 10),
+    services: toStringList(raw.services, 10),
+    business_areas: toStringList(raw.business_areas, 8),
+    tech_stack: mergedTechStack,
+    verified_technologies: verifiedTech,
+    ai_inferred_technologies: inferredTech,
+    important_technical_skills: toStringList(raw.important_technical_skills, 12),
+    company_culture: {
+      work_environment:
+        typeof cultureObj.work_environment === 'string' && cultureObj.work_environment.trim()
+          ? cultureObj.work_environment.trim()
+          : 'Not publicly verified',
+      values_and_mission:
+        typeof cultureObj.values_and_mission === 'string' && cultureObj.values_and_mission.trim()
+          ? cultureObj.values_and_mission.trim()
+          : 'Not publicly verified',
+      employee_insights:
+        typeof cultureObj.employee_insights === 'string' && cultureObj.employee_insights.trim()
+          ? cultureObj.employee_insights.trim()
+          : 'Not publicly verified',
+    },
+    hiring_trends:
+      typeof raw.hiring_trends === 'string' && raw.hiring_trends.trim()
+        ? raw.hiring_trends.trim()
+        : 'Not publicly verified',
+    hiring_opportunities: {
+      current_openings: sanitizedOpenings,
+      internship_opportunities:
+        typeof hiringObj.internship_opportunities === 'string' &&
+        hiringObj.internship_opportunities.trim()
+          ? hiringObj.internship_opportunities.trim()
+          : 'Check the official careers page for seasonal student and internship programs.',
+      required_skills: toStringList(hiringObj.required_skills, 12),
+      suggested_fresher_roles: toStringList(hiringObj.suggested_fresher_roles, 8),
+    },
+    recent_news: sanitizedNews,
+    ai_insights: {
+      culture_summary:
+        typeof aiInsightsObj.culture_summary === 'string' ? aiInsightsObj.culture_summary.trim() : '',
+      recruitment_signals: toStringList(aiInsightsObj.recruitment_signals, 8),
+      commonly_requested_skills: toStringList(aiInsightsObj.commonly_requested_skills, 10),
+      interview_prep_topics: toStringList(aiInsightsObj.interview_prep_topics, 10),
+      skills_to_learn: toStringList(aiInsightsObj.skills_to_learn, 10),
+      technologies_to_practice: toStringList(aiInsightsObj.technologies_to_practice, 10),
+      preparation_topics: toStringList(aiInsightsObj.preparation_topics, 8),
+      fresher_application_tips: toStringList(aiInsightsObj.fresher_application_tips, 8),
+    },
+    sources: sanitizedSources,
+    ai_provider: typeof raw.ai_provider === 'string' ? raw.ai_provider : '',
+    search_provider: typeof raw.search_provider === 'string' ? raw.search_provider : 'None',
+    fetched_at:
+      typeof raw.fetched_at === 'string' && raw.fetched_at.trim()
+        ? raw.fetched_at
+        : new Date().toISOString(),
+  };
 }
 
 export async function researchCompany(rawCompanyName: string): Promise<CompanyResearchPayload> {
@@ -469,104 +709,87 @@ export async function researchCompany(rawCompanyName: string): Promise<CompanyRe
   let searchProvider = serpData.usedSerpApi ? 'SerpAPI' : 'None';
   let groundedNotes = serpData.snippets;
 
-  // Step 2: Only call Gemini Google Search Grounding if SerpAPI did not provide search snippets
-  if (!groundedNotes && hasGemini) {
-    try {
-      const ai = getGeminiClient();
-      const groundedRes = await withTimeout(
-        ai.models.generateContent({
-          model: DEFAULT_MODEL,
-          contents: [
-            `Research the employer "${companyName}" using Google Search.`,
-            'Gather verified facts: official overview, industry, headquarters, year founded, official website, official careers page, company size, products, services, tech stack, culture, hiring trends, and recent news with dates and URLs.',
-            'If this is not a real, verifiable company, state clearly that no verified company was found.',
-          ].join('\n'),
-          config: {
-            tools: [{ googleSearch: {} }],
-            thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
-          },
-        }),
-        15000,
-        'Gemini Google Search grounding'
-      );
-      groundedNotes = (groundedRes.text ?? '').trim();
-      const chunks = groundedRes.candidates?.[0]?.groundingMetadata?.groundingChunks ?? [];
-      for (const chunk of chunks) {
-        const uri = sanitizeHttpUrl(chunk.web?.uri);
-        if (uri && !seenUrls.has(uri)) {
-          seenUrls.add(uri);
-          mergedSources.push({
-            title: chunk.web?.title || uri,
-            url: uri,
-            provider: 'Google Search Grounding',
-          });
-        }
-      }
-      if (groundedNotes) {
-        searchProvider = 'Google Search Grounding';
-      }
-    } catch {
-      // Gracefully continue without grounding if Gemini search tool hits quota/rate limit
-    }
-  }
-
-  // Step 3: Structure and synthesize report using Gemini with automatic Groq fallback
-  const analysisPrompt = [
-    `Requested Company Name: "${companyName}"`,
-    groundedNotes
-      ? `Live Web Search Context:\n${groundedNotes.slice(0, 11000)}`
-      : 'Live Web Search Context: Unavailable for this query. Be conservative—only confirm well-known real companies and clearly mark unverified details as "Not publicly verified". If the name is unknown or appears invalid/non-existent, set company_found=false.',
-    serpData.news.length > 0
-      ? `Verified Recent News (SerpAPI):\n${JSON.stringify(serpData.news)}`
-      : '',
-    serpData.openings.length > 0
-      ? `Verified Current Job Openings (SerpAPI Google Jobs):\n${JSON.stringify(serpData.openings)}`
-      : 'Verified Current Job Openings: None returned from search.',
-    serpData.websiteCandidate ? `Candidate Official Website: ${serpData.websiteCandidate}` : '',
-    serpData.careerUrlCandidate ? `Candidate Careers Page: ${serpData.careerUrlCandidate}` : '',
-    'Return the structured company research report as valid JSON following the exact schema.',
-  ]
-    .filter(Boolean)
-    .join('\n\n');
-
   let parsed: Record<string, unknown> | null = null;
   let aiProvider = '';
   let geminiError: string | null = null;
+  let geminiStatusCode = 502;
 
-  if (hasGemini) {
+  // Step 2: When SerpAPI did not supply search context, run single-pass Gemini Google Search grounded research
+  if (!groundedNotes && hasGemini) {
     try {
-      const result = await structureWithGemini(analysisPrompt);
-      parsed = result.data;
-      aiProvider = `Gemini (${result.model})`;
-    } catch (err: unknown) {
-      const msg = err instanceof Error ? err.message : String(err);
-      if (msg.includes('503') || msg.includes('UNAVAILABLE') || msg.includes('high demand')) {
-        geminiError =
-          'AI service is temporarily experiencing high demand. Please retry in a few seconds.';
-      } else if (msg.includes('timed out')) {
-        geminiError = 'AI analysis request timed out. Please retry in a moment.';
-      } else {
-        geminiError = formatAiError(err).message;
+      const grounded = await runSinglePassGroundedResearch(companyName, seenUrls);
+      if (grounded.sources.length > 0) {
+        mergedSources.push(...grounded.sources);
       }
+      if (grounded.groundedNotes) {
+        groundedNotes = grounded.groundedNotes;
+        searchProvider = 'Google Search Grounding';
+      }
+      if (grounded.parsed) {
+        parsed = grounded.parsed;
+        aiProvider = `Gemini (${grounded.model})`;
+      }
+    } catch (err: unknown) {
+      if (isPermanentAiError(err)) {
+        const formatted = formatAiError(err);
+        throw new CompanyResearchError(formatted.message, formatted.statusCode);
+      }
+      const formatted = formatAiError(err);
+      geminiError = formatted.message;
+      geminiStatusCode = formatted.statusCode;
+      // If search grounding failed transiently, Step 3 below still attempts structured synthesis or Groq fallback
     }
   }
 
-  if (!parsed && hasGroq) {
-    const groqResult = await callGroqJson<Record<string, unknown>>(
-      STRUCTURED_SYSTEM_INSTRUCTION,
-      analysisPrompt
-    );
-    if (groqResult && typeof groqResult === 'object') {
-      parsed = groqResult;
-      aiProvider = 'Groq';
+  // Step 3: Structure and synthesize report using Gemini (if not already produced in Step 2) with automatic Groq fallback
+  if (!parsed) {
+    const analysisPrompt = [
+      `Requested Company Name: "${companyName}"`,
+      groundedNotes
+        ? `Live Web Search Context:\n${groundedNotes.slice(0, 11000)}`
+        : 'Live Web Search Context: Unavailable for this query. Be conservative—only confirm well-known real companies and clearly mark unverified details as "Not publicly verified". If the name is unknown or appears invalid/non-existent, set company_found=false.',
+      serpData.news.length > 0
+        ? `Verified Recent News (SerpAPI):\n${JSON.stringify(serpData.news)}`
+        : '',
+      serpData.openings.length > 0
+        ? `Verified Current Job Openings (SerpAPI Google Jobs):\n${JSON.stringify(serpData.openings)}`
+        : 'Verified Current Job Openings: None returned from search.',
+      serpData.websiteCandidate ? `Candidate Official Website: ${serpData.websiteCandidate}` : '',
+      serpData.careerUrlCandidate ? `Candidate Careers Page: ${serpData.careerUrlCandidate}` : '',
+      'Return the structured company research report as valid JSON following the exact schema.',
+    ]
+      .filter(Boolean)
+      .join('\n\n');
+
+    if (hasGemini) {
+      try {
+        const result = await structureWithGemini(analysisPrompt);
+        parsed = result.data;
+        aiProvider = `Gemini (${result.model})`;
+      } catch (err: unknown) {
+        const formatted = formatAiError(err);
+        geminiError = formatted.message;
+        geminiStatusCode = isTransientAiError(err) ? formatted.statusCode : 502;
+      }
+    }
+
+    if (!parsed && hasGroq) {
+      const groqResult = await callGroqJson<Record<string, unknown>>(
+        STRUCTURED_SYSTEM_INSTRUCTION,
+        analysisPrompt
+      );
+      if (groqResult && typeof groqResult === 'object') {
+        parsed = groqResult;
+        aiProvider = 'Groq';
+      }
     }
   }
 
   if (!parsed) {
     throw new CompanyResearchError(
       geminiError ||
-        'AI analysis providers are temporarily unavailable or rate-limited. Please retry in a moment.',
-      502
+        'Company research providers are temporarily unavailable or experiencing high demand. Please retry in a moment.',
+      geminiStatusCode
     );
   }
 
@@ -578,124 +801,31 @@ export async function researchCompany(rawCompanyName: string): Promise<CompanyRe
     throw new CompanyResearchError(reason, 404);
   }
 
-  const sanitizedNews = (
-    serpData.news.length > 0 ? serpData.news : Array.isArray(parsed.recent_news) ? parsed.recent_news : []
-  )
-    .map((item: unknown) => {
-      const n = (item && typeof item === 'object' ? item : {}) as Record<string, unknown>;
-      return {
-        title: typeof n.title === 'string' && n.title.trim() ? n.title.trim() : '',
-        date: typeof n.date === 'string' && n.date.trim() ? n.date.trim() : 'Date not listed',
-        source: typeof n.source === 'string' && n.source.trim() ? n.source.trim() : 'Web',
-        url: sanitizeHttpUrl(n.url),
-        snippet: typeof n.snippet === 'string' ? n.snippet.trim() : '',
-      };
-    })
-    .filter((n) => n.title.length > 0)
-    .slice(0, 6);
-
-  const verifiedTech = toStringList(parsed.verified_technologies, 12);
-  const inferredTech = toStringList(parsed.ai_inferred_technologies, 12);
-  const mergedTechStack = Array.from(new Set([...verifiedTech, ...inferredTech])).slice(0, 15);
-
-  const cultureObj = (
-    parsed.company_culture && typeof parsed.company_culture === 'object'
-      ? parsed.company_culture
-      : {}
-  ) as Record<string, unknown>;
-
-  const hiringObj = (
+  const websiteUrl = sanitizeHttpUrl(parsed.website) || serpData.websiteCandidate;
+  const careerPageUrl = sanitizeHttpUrl(parsed.career_page) || serpData.careerUrlCandidate;
+  const rawHiring = (
     parsed.hiring_opportunities && typeof parsed.hiring_opportunities === 'object'
       ? parsed.hiring_opportunities
       : {}
   ) as Record<string, unknown>;
 
-  const aiInsightsObj = (
-    parsed.ai_insights && typeof parsed.ai_insights === 'object' ? parsed.ai_insights : {}
-  ) as Record<string, unknown>;
-
-  const websiteUrl = sanitizeHttpUrl(parsed.website) || serpData.websiteCandidate;
-  const careerPageUrl = sanitizeHttpUrl(parsed.career_page) || serpData.careerUrlCandidate;
-
-  const payload: CompanyResearchPayload = {
-    company_name:
-      typeof parsed.company_name === 'string' && parsed.company_name.trim()
-        ? parsed.company_name.trim()
-        : companyName,
-    overview:
-      typeof parsed.overview === 'string' && parsed.overview.trim()
-        ? parsed.overview.trim()
-        : 'Public overview was not available from search sources.',
-    industry:
-      typeof parsed.industry === 'string' && parsed.industry.trim()
-        ? parsed.industry.trim()
-        : 'Not publicly verified',
-    headquarters:
-      typeof parsed.headquarters === 'string' && parsed.headquarters.trim()
-        ? parsed.headquarters.trim()
-        : 'Not publicly verified',
-    year_founded:
-      typeof parsed.year_founded === 'string' && parsed.year_founded.trim()
-        ? parsed.year_founded.trim()
-        : 'Not publicly verified',
-    website: websiteUrl,
-    career_page: careerPageUrl,
-    company_size:
-      typeof parsed.company_size === 'string' && parsed.company_size.trim()
-        ? parsed.company_size.trim()
-        : 'Not publicly verified',
-    products: toStringList(parsed.products, 10),
-    services: toStringList(parsed.services, 10),
-    business_areas: toStringList(parsed.business_areas, 8),
-    tech_stack: mergedTechStack,
-    verified_technologies: verifiedTech,
-    ai_inferred_technologies: inferredTech,
-    important_technical_skills: toStringList(parsed.important_technical_skills, 12),
-    company_culture: {
-      work_environment:
-        typeof cultureObj.work_environment === 'string' && cultureObj.work_environment.trim()
-          ? cultureObj.work_environment.trim()
-          : 'Not publicly verified',
-      values_and_mission:
-        typeof cultureObj.values_and_mission === 'string' && cultureObj.values_and_mission.trim()
-          ? cultureObj.values_and_mission.trim()
-          : 'Not publicly verified',
-      employee_insights:
-        typeof cultureObj.employee_insights === 'string' && cultureObj.employee_insights.trim()
-          ? cultureObj.employee_insights.trim()
-          : 'Not publicly verified',
+  const payload = normalizeCompanyResearchPayload(
+    {
+      ...parsed,
+      website: websiteUrl,
+      career_page: careerPageUrl,
+      recent_news: serpData.news.length > 0 ? serpData.news : parsed.recent_news,
+      hiring_opportunities: {
+        ...rawHiring,
+        current_openings: serpData.openings,
+      },
+      sources: mergedSources,
+      ai_provider: aiProvider,
+      search_provider: searchProvider,
+      fetched_at: new Date().toISOString(),
     },
-    hiring_trends:
-      typeof parsed.hiring_trends === 'string' && parsed.hiring_trends.trim()
-        ? parsed.hiring_trends.trim()
-        : 'Not publicly verified',
-    hiring_opportunities: {
-      current_openings: serpData.openings,
-      internship_opportunities:
-        typeof hiringObj.internship_opportunities === 'string' &&
-        hiringObj.internship_opportunities.trim()
-          ? hiringObj.internship_opportunities.trim()
-          : 'Check the official careers page for seasonal student and internship programs.',
-      required_skills: toStringList(hiringObj.required_skills, 12),
-      suggested_fresher_roles: toStringList(hiringObj.suggested_fresher_roles, 8),
-    },
-    recent_news: sanitizedNews,
-    ai_insights: {
-      culture_summary:
-        typeof aiInsightsObj.culture_summary === 'string' ? aiInsightsObj.culture_summary.trim() : '',
-      recruitment_signals: toStringList(aiInsightsObj.recruitment_signals, 8),
-      commonly_requested_skills: toStringList(aiInsightsObj.commonly_requested_skills, 10),
-      interview_prep_topics: toStringList(aiInsightsObj.interview_prep_topics, 10),
-      skills_to_learn: toStringList(aiInsightsObj.skills_to_learn, 10),
-      technologies_to_practice: toStringList(aiInsightsObj.technologies_to_practice, 10),
-      preparation_topics: toStringList(aiInsightsObj.preparation_topics, 8),
-      fresher_application_tips: toStringList(aiInsightsObj.fresher_application_tips, 8),
-    },
-    sources: mergedSources.slice(0, 12),
-    ai_provider: aiProvider,
-    search_provider: searchProvider,
-    fetched_at: new Date().toISOString(),
-  };
+    companyName
+  );
 
   companyCache.set(key, payload, 15 * 60 * 1000);
   return payload;
