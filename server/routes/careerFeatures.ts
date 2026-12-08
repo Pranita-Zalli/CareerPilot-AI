@@ -4,6 +4,7 @@ import { db, safeJsonParse } from '../db';
 import { AuthenticatedRequest, requireAuth } from '../auth';
 import { clampInt, cleanString, cleanStringArray, sanitizeHttpUrl } from '../utils/cache';
 import {
+  AiServiceError,
   analyzeResumeWithAI,
   assistResumeBuilderWithAI,
   chatCareerAssistantWithAI,
@@ -12,7 +13,11 @@ import {
   generateInterviewQuestionWithAI,
 } from '../services/aiService';
 import { searchJobs } from '../services/jobSearchService';
-import { researchCompany, CompanyResearchError } from '../services/companyResearchService';
+import {
+  researchCompany,
+  CompanyResearchError,
+  normalizeCompanyResearchPayload,
+} from '../services/companyResearchService';
 import { extractResumeFileText } from '../services/fileExtractService';
 import {
   assistantChatLimiter,
@@ -915,12 +920,18 @@ router.get('/companies', requireAuth, (req: AuthenticatedRequest, res) => {
     .prepare('SELECT * FROM companies WHERE user_id = ? ORDER BY fetched_at DESC LIMIT 20')
     .all(req.user!.id) as Array<Record<string, unknown>>;
 
-  const companies = rows.map((row) => ({
-    id: Number(row.id),
-    user_id: Number(row.user_id),
-    ...safeJsonParse<Record<string, unknown>>(String(row.research_json ?? '{}'), {}),
-    fetched_at: String(row.fetched_at ?? ''),
-  }));
+  const companies = rows.map((row) => {
+    const parsed = safeJsonParse<Record<string, unknown>>(String(row.research_json ?? '{}'), {});
+    const normalized = normalizeCompanyResearchPayload(
+      { ...parsed, fetched_at: String(row.fetched_at ?? parsed.fetched_at ?? '') },
+      String(row.company_name ?? 'Unknown Company')
+    );
+    return {
+      id: Number(row.id),
+      user_id: Number(row.user_id),
+      ...normalized,
+    };
+  });
   res.json({ companies });
 });
 
@@ -1011,7 +1022,8 @@ router.post('/interviews/sessions', requireAuth, interviewAiLimiter, async (req:
 
     res.status(201).json({ session: formatInterviewSession(sessionRow) });
   } catch (err: unknown) {
-    res.status(502).json({
+    const status = err instanceof AiServiceError ? err.statusCode : 502;
+    res.status(status).json({
       error: err instanceof Error ? err.message : 'Unable to start interview session.',
     });
   }
@@ -1053,7 +1065,8 @@ router.post('/interviews/sessions/:id/next', requireAuth, interviewAiLimiter, as
       .get(sessionId, userId) as Record<string, unknown>;
     res.json({ session: formatInterviewSession(updatedRow) });
   } catch (err: unknown) {
-    res.status(502).json({
+    const status = err instanceof AiServiceError ? err.statusCode : 502;
+    res.status(status).json({
       error: err instanceof Error ? err.message : 'Could not generate next question.',
     });
   }
@@ -1127,7 +1140,8 @@ router.post('/interviews/questions/:id/answer', requireAuth, interviewAiLimiter,
 
     res.json({ session: formatInterviewSession(updatedSession) });
   } catch (err: unknown) {
-    res.status(502).json({
+    const status = err instanceof AiServiceError ? err.statusCode : 502;
+    res.status(status).json({
       error: err instanceof Error ? err.message : 'Unable to evaluate answer right now.',
     });
   }
