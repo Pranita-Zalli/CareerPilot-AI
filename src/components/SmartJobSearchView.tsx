@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   Search,
   MapPin,
@@ -10,8 +10,25 @@ import {
   X,
   Info,
   Building2,
+  RotateCcw,
+  Plus,
+  AlertCircle,
 } from 'lucide-react';
 import { apiRequest, isSafeExternalUrl } from '../lib/api';
+import {
+  EMPLOYMENT_TYPE_OPTIONS,
+  EXPERIENCE_LEVEL_OPTIONS,
+  INITIAL_JOB_FILTERS,
+  POSTED_DATE_OPTIONS,
+  WORK_MODE_OPTIONS,
+  countActiveFilterCategories,
+  filterJobListings,
+  getActiveFilterChips,
+  mergeUniqueSkills,
+  parseSkillTerms,
+  type ActiveFilterChip,
+  type JobFilterState,
+} from '../lib/jobFilters';
 import type { JobListing, SavedJob, UserProfile } from '../types/career';
 
 interface SmartJobSearchViewProps {
@@ -28,12 +45,8 @@ export default function SmartJobSearchView({
   const [tab, setTab] = useState<'discover' | 'saved'>('discover');
   const [query, setQuery] = useState(profile.target_role || 'Software Engineer');
   const [location, setLocation] = useState(profile.preferred_location || '');
-  const [workMode, setWorkMode] = useState('All');
-  const [employmentType, setEmploymentType] = useState('All');
-  const [experienceLevel, setExperienceLevel] = useState('All');
-  const [minSalary, setMinSalary] = useState('');
-  const [skillFilter, setSkillFilter] = useState('');
-  const [postedWithinDays, setPostedWithinDays] = useState('');
+  const [filters, setFilters] = useState<JobFilterState>(INITIAL_JOB_FILTERS);
+  const [skillInput, setSkillInput] = useState('');
   const [showFilters, setShowFilters] = useState(false);
 
   const [jobs, setJobs] = useState<JobListing[]>([]);
@@ -42,23 +55,37 @@ export default function SmartJobSearchView({
   const [notice, setNotice] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [actionError, setActionError] = useState<string | null>(null);
   const [selectedJob, setSelectedJob] = useState<JobListing | SavedJob | null>(null);
   const [actionMessage, setActionMessage] = useState<string | null>(null);
 
-  async function runSearch(e?: React.FormEvent) {
+  const filteredJobs = useMemo(
+    () => filterJobListings(jobs, filters, skillInput),
+    [jobs, filters, skillInput]
+  );
+
+  const activeChips = useMemo(
+    () => getActiveFilterChips(filters, skillInput),
+    [filters, skillInput]
+  );
+
+  const activeCategoryCount = useMemo(
+    () => countActiveFilterCategories(filters, skillInput),
+    [filters, skillInput]
+  );
+
+  const hasActiveFilters = activeChips.length > 0;
+
+  async function runSearch(e?: React.FormEvent, overrides?: { q?: string; loc?: string }) {
     if (e) e.preventDefault();
     setLoading(true);
     setError(null);
+    const searchQ = (overrides?.q ?? query).trim();
+    const searchLoc = (overrides?.loc ?? location).trim();
     try {
       const qs = new URLSearchParams();
-      if (query.trim()) qs.set('q', query.trim());
-      if (location.trim()) qs.set('location', location.trim());
-      if (workMode !== 'All') qs.set('workMode', workMode);
-      if (employmentType !== 'All') qs.set('employmentType', employmentType);
-      if (experienceLevel !== 'All') qs.set('experienceLevel', experienceLevel);
-      if (minSalary.trim()) qs.set('minSalary', minSalary.trim());
-      if (skillFilter.trim()) qs.set('skill', skillFilter.trim());
-      if (postedWithinDays.trim()) qs.set('postedWithinDays', postedWithinDays.trim());
+      if (searchQ) qs.set('q', searchQ);
+      if (searchLoc) qs.set('location', searchLoc);
 
       const res = await apiRequest<{
         jobs: JobListing[];
@@ -75,6 +102,76 @@ export default function SmartJobSearchView({
     } finally {
       setLoading(false);
     }
+  }
+
+  function toggleCategoryOption(
+    field: 'workModes' | 'employmentTypes' | 'experienceLevels',
+    value: string
+  ) {
+    setFilters((prev) => {
+      const exists = prev[field].includes(value);
+      return {
+        ...prev,
+        [field]: exists ? prev[field].filter((item) => item !== value) : [...prev[field], value],
+      };
+    });
+  }
+
+  function commitSkillInput() {
+    const terms = parseSkillTerms(skillInput);
+    if (terms.length === 0) return;
+    setFilters((prev) => ({
+      ...prev,
+      skills: mergeUniqueSkills(prev.skills, terms),
+    }));
+    setSkillInput('');
+  }
+
+  function removeFilterChip(chip: ActiveFilterChip) {
+    switch (chip.category) {
+      case 'workMode':
+        setFilters((prev) => ({
+          ...prev,
+          workModes: prev.workModes.filter((m) => m !== chip.value),
+        }));
+        break;
+      case 'employmentType':
+        setFilters((prev) => ({
+          ...prev,
+          employmentTypes: prev.employmentTypes.filter((t) => t !== chip.value),
+        }));
+        break;
+      case 'experienceLevel':
+        setFilters((prev) => ({
+          ...prev,
+          experienceLevels: prev.experienceLevels.filter((l) => l !== chip.value),
+        }));
+        break;
+      case 'minSalary':
+        setFilters((prev) => ({ ...prev, minSalary: '' }));
+        break;
+      case 'postedWithinDays':
+        setFilters((prev) => ({ ...prev, postedWithinDays: '' }));
+        break;
+      case 'skill':
+        if (chip.fromPendingInput) {
+          const remaining = parseSkillTerms(skillInput).filter(
+            (term) => term.toLowerCase() !== chip.value.toLowerCase()
+          );
+          setSkillInput(remaining.join(', '));
+        } else {
+          setFilters((prev) => ({
+            ...prev,
+            skills: prev.skills.filter((s) => s.toLowerCase() !== chip.value.toLowerCase()),
+          }));
+        }
+        break;
+    }
+  }
+
+  function clearAllFilters() {
+    setFilters((prev) => ({ ...INITIAL_JOB_FILTERS, matchMode: prev.matchMode }));
+    setSkillInput('');
   }
 
   async function loadSavedJobs() {
@@ -126,7 +223,7 @@ export default function SmartJobSearchView({
       await loadSavedJobs();
       onDataChanged();
     } catch (err: unknown) {
-      setError(err instanceof Error ? err.message : 'Failed to update saved job.');
+      setActionError(err instanceof Error ? err.message : 'Failed to update saved job.');
     }
   }
 
@@ -142,7 +239,7 @@ export default function SmartJobSearchView({
       }
       onDataChanged();
     } catch (err: unknown) {
-      setError(err instanceof Error ? err.message : 'Could not remove saved job.');
+      setActionError(err instanceof Error ? err.message : 'Could not remove saved job.');
     }
   }
 
@@ -178,7 +275,7 @@ export default function SmartJobSearchView({
       setActionMessage(`Added "${job.title}" at ${job.company} to Job Management as Applied.`);
       onDataChanged();
     } catch (err: unknown) {
-      setError(err instanceof Error ? err.message : 'Failed to record application.');
+      setActionError(err instanceof Error ? err.message : 'Failed to record application.');
     }
   }
 
@@ -203,7 +300,7 @@ export default function SmartJobSearchView({
                 : 'text-[#66758D] dark:text-[#9AA8C0]'
             }`}
           >
-            Discover ({jobs.length})
+            Discover ({filteredJobs.length})
           </button>
           <button
             type="button"
@@ -226,6 +323,18 @@ export default function SmartJobSearchView({
         <div className="px-4 py-2.5 rounded-xl bg-[#46D6A0]/10 border border-[#46D6A0]/30 text-xs text-[#15803D] dark:text-[#46D6A0] flex items-center justify-between gap-3">
           <span>{actionMessage}</span>
           <button type="button" onClick={() => setActionMessage(null)} className="cursor-pointer">
+            <X className="w-3.5 h-3.5" />
+          </button>
+        </div>
+      )}
+
+      {actionError && (
+        <div
+          role="alert"
+          className="px-4 py-2.5 rounded-xl bg-[#FF7185]/10 border border-[#FF7185]/30 text-xs text-[#D63354] dark:text-[#FF7185] flex items-center justify-between gap-3"
+        >
+          <span>{actionError}</span>
+          <button type="button" onClick={() => setActionError(null)} className="cursor-pointer">
             <X className="w-3.5 h-3.5" />
           </button>
         </div>
@@ -263,10 +372,15 @@ export default function SmartJobSearchView({
                 <button
                   type="button"
                   onClick={() => setShowFilters((s) => !s)}
-                  className="px-3.5 py-2.5 rounded-xl text-xs sm:text-sm font-medium bg-[#EEF1F8] dark:bg-[#1B2640] text-[#182238] dark:text-[#F4F6FF] inline-flex items-center gap-1.5 cursor-pointer whitespace-nowrap"
+                  aria-expanded={showFilters}
+                  className={`px-3.5 py-2.5 rounded-xl text-xs sm:text-sm font-medium inline-flex items-center gap-1.5 cursor-pointer whitespace-nowrap border transition-colors ${
+                    hasActiveFilters || showFilters
+                      ? 'bg-[#6653E8]/10 dark:bg-[#7865F5]/20 border-[#6653E8]/40 dark:border-[#7865F5]/50 text-[#6653E8] dark:text-[#A78BFA]'
+                      : 'bg-[#EEF1F8] dark:bg-[#1B2640] border-transparent text-[#182238] dark:text-[#F4F6FF]'
+                  }`}
                 >
                   <SlidersHorizontal className="w-4 h-4" />
-                  <span>Filters</span>
+                  <span>{hasActiveFilters ? `Filters (${activeChips.length})` : 'Filters'}</span>
                 </button>
                 <button
                   type="submit"
@@ -279,107 +393,284 @@ export default function SmartJobSearchView({
             </div>
 
             {showFilters && (
-              <div className="pt-3 border-t border-[#E5E9F2] dark:border-white/10 grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-3">
-                <div>
-                  <label className="block text-[11px] font-medium text-[#66758D] dark:text-[#9AA8C0] mb-1">
-                    Work Mode
-                  </label>
-                  <select
-                    value={workMode}
-                    onChange={(e) => setWorkMode(e.target.value)}
-                    className="w-full px-3 py-2 rounded-xl text-xs bg-[#F6F7FC] dark:bg-[#1B2640] border border-[#E5E9F2] dark:border-white/10"
+              <div className="pt-3.5 border-t border-[#E5E9F2] dark:border-white/10 space-y-4">
+                {/* Multi-select Categories (OR within each category) */}
+                <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+                  <div className="space-y-1.5">
+                    <div className="flex items-center justify-between">
+                      <span className="text-[11px] font-medium text-[#66758D] dark:text-[#9AA8C0]">
+                        Work Mode
+                      </span>
+                      {filters.workModes.length > 0 && (
+                        <button
+                          type="button"
+                          onClick={() => setFilters((prev) => ({ ...prev, workModes: [] }))}
+                          className="text-[11px] text-[#6653E8] dark:text-[#38D9F5] hover:underline cursor-pointer"
+                        >
+                          Any
+                        </button>
+                      )}
+                    </div>
+                    <div className="flex flex-wrap gap-1.5">
+                      {WORK_MODE_OPTIONS.map((mode) => {
+                        const selected = filters.workModes.includes(mode);
+                        return (
+                          <button
+                            key={mode}
+                            type="button"
+                            onClick={() => toggleCategoryOption('workModes', mode)}
+                            aria-pressed={selected}
+                            className={`px-2.5 py-1.5 rounded-lg text-xs font-medium border transition-colors cursor-pointer ${
+                              selected
+                                ? 'bg-[#6653E8] dark:bg-[#7865F5] border-[#6653E8] dark:border-[#7865F5] text-white'
+                                : 'bg-[#F6F7FC] dark:bg-[#1B2640] border-[#E5E9F2] dark:border-white/10 text-[#66758D] dark:text-[#9AA8C0] hover:text-[#182238] dark:hover:text-[#F4F6FF]'
+                            }`}
+                          >
+                            {mode}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+
+                  <div className="space-y-1.5">
+                    <div className="flex items-center justify-between">
+                      <span className="text-[11px] font-medium text-[#66758D] dark:text-[#9AA8C0]">
+                        Employment Type
+                      </span>
+                      {filters.employmentTypes.length > 0 && (
+                        <button
+                          type="button"
+                          onClick={() => setFilters((prev) => ({ ...prev, employmentTypes: [] }))}
+                          className="text-[11px] text-[#6653E8] dark:text-[#38D9F5] hover:underline cursor-pointer"
+                        >
+                          Any
+                        </button>
+                      )}
+                    </div>
+                    <div className="flex flex-wrap gap-1.5">
+                      {EMPLOYMENT_TYPE_OPTIONS.map((type) => {
+                        const selected = filters.employmentTypes.includes(type);
+                        return (
+                          <button
+                            key={type}
+                            type="button"
+                            onClick={() => toggleCategoryOption('employmentTypes', type)}
+                            aria-pressed={selected}
+                            className={`px-2.5 py-1.5 rounded-lg text-xs font-medium border transition-colors cursor-pointer ${
+                              selected
+                                ? 'bg-[#6653E8] dark:bg-[#7865F5] border-[#6653E8] dark:border-[#7865F5] text-white'
+                                : 'bg-[#F6F7FC] dark:bg-[#1B2640] border-[#E5E9F2] dark:border-white/10 text-[#66758D] dark:text-[#9AA8C0] hover:text-[#182238] dark:hover:text-[#F4F6FF]'
+                            }`}
+                          >
+                            {type}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+
+                  <div className="space-y-1.5">
+                    <div className="flex items-center justify-between">
+                      <span className="text-[11px] font-medium text-[#66758D] dark:text-[#9AA8C0]">
+                        Experience Level
+                      </span>
+                      {filters.experienceLevels.length > 0 && (
+                        <button
+                          type="button"
+                          onClick={() => setFilters((prev) => ({ ...prev, experienceLevels: [] }))}
+                          className="text-[11px] text-[#6653E8] dark:text-[#38D9F5] hover:underline cursor-pointer"
+                        >
+                          Any
+                        </button>
+                      )}
+                    </div>
+                    <div className="flex flex-wrap gap-1.5">
+                      {EXPERIENCE_LEVEL_OPTIONS.map((level) => {
+                        const selected = filters.experienceLevels.includes(level);
+                        return (
+                          <button
+                            key={level}
+                            type="button"
+                            onClick={() => toggleCategoryOption('experienceLevels', level)}
+                            aria-pressed={selected}
+                            className={`px-2.5 py-1.5 rounded-lg text-xs font-medium border transition-colors cursor-pointer ${
+                              selected
+                                ? 'bg-[#6653E8] dark:bg-[#7865F5] border-[#6653E8] dark:border-[#7865F5] text-white'
+                                : 'bg-[#F6F7FC] dark:bg-[#1B2640] border-[#E5E9F2] dark:border-white/10 text-[#66758D] dark:text-[#9AA8C0] hover:text-[#182238] dark:hover:text-[#F4F6FF]'
+                            }`}
+                          >
+                            {level}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+                </div>
+
+                {/* Numeric / Skill / Date / Match Mode Row */}
+                <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3 pt-1">
+                  <div>
+                    <label className="block text-[11px] font-medium text-[#66758D] dark:text-[#9AA8C0] mb-1">
+                      Min Salary (USD)
+                    </label>
+                    <input
+                      type="number"
+                      min={0}
+                      step={5000}
+                      value={filters.minSalary}
+                      onChange={(e) => setFilters((prev) => ({ ...prev, minSalary: e.target.value }))}
+                      placeholder="e.g. 80000"
+                      className="w-full px-3 py-2 rounded-xl text-xs bg-[#F6F7FC] dark:bg-[#1B2640] border border-[#E5E9F2] dark:border-white/10"
+                    />
+                  </div>
+
+                  <div>
+                    <label className="block text-[11px] font-medium text-[#66758D] dark:text-[#9AA8C0] mb-1">
+                      Required Skills
+                    </label>
+                    <div className="flex items-center gap-1.5">
+                      <input
+                        type="text"
+                        value={skillInput}
+                        onChange={(e) => setSkillInput(e.target.value)}
+                        onKeyDown={(e) => {
+                          if (e.key === 'Enter') {
+                            e.preventDefault();
+                            commitSkillInput();
+                          }
+                        }}
+                        placeholder="e.g. Python, React"
+                        className="w-full min-w-0 px-3 py-2 rounded-xl text-xs bg-[#F6F7FC] dark:bg-[#1B2640] border border-[#E5E9F2] dark:border-white/10"
+                      />
+                      <button
+                        type="button"
+                        onClick={commitSkillInput}
+                        disabled={!skillInput.trim()}
+                        aria-label="Add skill filter"
+                        title="Add skill filter"
+                        className="p-2 rounded-xl bg-[#EEF1F8] dark:bg-[#1B2640] border border-[#E5E9F2] dark:border-white/10 text-[#182238] dark:text-[#F4F6FF] disabled:opacity-40 cursor-pointer shrink-0"
+                      >
+                        <Plus className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
+                  </div>
+
+                  <div>
+                    <label className="block text-[11px] font-medium text-[#66758D] dark:text-[#9AA8C0] mb-1">
+                      Posted Date
+                    </label>
+                    <select
+                      value={filters.postedWithinDays}
+                      onChange={(e) =>
+                        setFilters((prev) => ({ ...prev, postedWithinDays: e.target.value }))
+                      }
+                      className="w-full px-3 py-2 rounded-xl text-xs bg-[#F6F7FC] dark:bg-[#1B2640] border border-[#E5E9F2] dark:border-white/10"
+                    >
+                      <option value="">Any time</option>
+                      {POSTED_DATE_OPTIONS.map((opt) => (
+                        <option key={opt.value} value={opt.value}>
+                          {opt.label}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+
+                  <div>
+                    <label className="block text-[11px] font-medium text-[#66758D] dark:text-[#9AA8C0] mb-1">
+                      Category Matching
+                    </label>
+                    <div
+                      className="flex items-center gap-1 p-0.5 rounded-xl bg-[#EEF1F8] dark:bg-[#1B2640] border border-[#E5E9F2] dark:border-white/10"
+                      role="group"
+                      aria-label="Filter matching mode"
+                    >
+                      <button
+                        type="button"
+                        onClick={() => setFilters((prev) => ({ ...prev, matchMode: 'all' }))}
+                        aria-pressed={filters.matchMode === 'all'}
+                        className={`flex-1 py-1.5 px-2 rounded-lg text-xs font-semibold transition-colors cursor-pointer whitespace-nowrap ${
+                          filters.matchMode === 'all'
+                            ? 'bg-white dark:bg-[#131B2E] text-[#182238] dark:text-[#F4F6FF] shadow-xs'
+                            : 'text-[#66758D] dark:text-[#9AA8C0]'
+                        }`}
+                      >
+                        Match All
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setFilters((prev) => ({ ...prev, matchMode: 'any' }))}
+                        aria-pressed={filters.matchMode === 'any'}
+                        className={`flex-1 py-1.5 px-2 rounded-lg text-xs font-semibold transition-colors cursor-pointer whitespace-nowrap ${
+                          filters.matchMode === 'any'
+                            ? 'bg-white dark:bg-[#131B2E] text-[#182238] dark:text-[#F4F6FF] shadow-xs'
+                            : 'text-[#66758D] dark:text-[#9AA8C0]'
+                        }`}
+                      >
+                        Match Any
+                      </button>
+                    </div>
+                  </div>
+                </div>
+
+                {/* Filter Panel Footer */}
+                <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-[#E5E9F2] dark:border-white/10 text-[11px] text-[#66758D] dark:text-[#9AA8C0]">
+                  <span>
+                    {filters.matchMode === 'all'
+                      ? 'Multiple selections inside a category match any of them; separate categories must all match.'
+                      : 'Showing live jobs that match at least one active filter category.'}
+                  </span>
+                  {hasActiveFilters && (
+                    <button
+                      type="button"
+                      onClick={clearAllFilters}
+                      className="inline-flex items-center gap-1 text-xs font-semibold text-[#D63354] dark:text-[#FF7185] hover:underline cursor-pointer"
+                    >
+                      <RotateCcw className="w-3 h-3" />
+                      <span>Clear All Filters</span>
+                    </button>
+                  )}
+                </div>
+              </div>
+            )}
+
+            {/* Active Filters Summary Strip (always visible when filters are active) */}
+            {hasActiveFilters && (
+              <div className="pt-3 border-t border-[#E5E9F2] dark:border-white/10 flex flex-wrap items-center gap-2">
+                <span className="text-[11px] font-semibold text-[#66758D] dark:text-[#9AA8C0] mr-0.5">
+                  Active filters{filters.matchMode === 'any' ? ' (Match Any)' : ''}:
+                </span>
+                {activeChips.map((chip) => (
+                  <span
+                    key={chip.id}
+                    className="inline-flex items-center gap-1.5 pl-2.5 pr-1.5 py-1 rounded-lg text-xs bg-[#EEF1F8] dark:bg-[#1B2640] border border-[#E5E9F2] dark:border-white/10 text-[#182238] dark:text-[#F4F6FF]"
                   >
-                    <option value="All">All Modes</option>
-                    <option value="Remote">Remote</option>
-                    <option value="Hybrid">Hybrid</option>
-                    <option value="Onsite">Onsite</option>
-                  </select>
-                </div>
-
-                <div>
-                  <label className="block text-[11px] font-medium text-[#66758D] dark:text-[#9AA8C0] mb-1">
-                    Employment Type
-                  </label>
-                  <select
-                    value={employmentType}
-                    onChange={(e) => setEmploymentType(e.target.value)}
-                    className="w-full px-3 py-2 rounded-xl text-xs bg-[#F6F7FC] dark:bg-[#1B2640] border border-[#E5E9F2] dark:border-white/10"
-                  >
-                    <option value="All">All Types</option>
-                    <option value="Full-Time">Full-Time</option>
-                    <option value="Internship">Internship</option>
-                    <option value="Part-Time">Part-Time</option>
-                    <option value="Contract">Contract</option>
-                  </select>
-                </div>
-
-                <div>
-                  <label className="block text-[11px] font-medium text-[#66758D] dark:text-[#9AA8C0] mb-1">
-                    Experience
-                  </label>
-                  <select
-                    value={experienceLevel}
-                    onChange={(e) => setExperienceLevel(e.target.value)}
-                    className="w-full px-3 py-2 rounded-xl text-xs bg-[#F6F7FC] dark:bg-[#1B2640] border border-[#E5E9F2] dark:border-white/10"
-                  >
-                    <option value="All">All Levels</option>
-                    <option value="Entry / Intern">Entry / Intern</option>
-                    <option value="Mid-Level">Mid-Level</option>
-                    <option value="Senior">Senior</option>
-                    <option value="Lead / Staff">Lead / Staff</option>
-                  </select>
-                </div>
-
-                <div>
-                  <label className="block text-[11px] font-medium text-[#66758D] dark:text-[#9AA8C0] mb-1">
-                    Min Salary (USD)
-                  </label>
-                  <input
-                    type="number"
-                    min={0}
-                    step={5000}
-                    value={minSalary}
-                    onChange={(e) => setMinSalary(e.target.value)}
-                    placeholder="e.g. 80000"
-                    className="w-full px-3 py-2 rounded-xl text-xs bg-[#F6F7FC] dark:bg-[#1B2640] border border-[#E5E9F2] dark:border-white/10"
-                  />
-                </div>
-
-                <div>
-                  <label className="block text-[11px] font-medium text-[#66758D] dark:text-[#9AA8C0] mb-1">
-                    Required Skill
-                  </label>
-                  <input
-                    type="text"
-                    value={skillFilter}
-                    onChange={(e) => setSkillFilter(e.target.value)}
-                    placeholder="e.g. Python, React"
-                    className="w-full px-3 py-2 rounded-xl text-xs bg-[#F6F7FC] dark:bg-[#1B2640] border border-[#E5E9F2] dark:border-white/10"
-                  />
-                </div>
-
-                <div>
-                  <label className="block text-[11px] font-medium text-[#66758D] dark:text-[#9AA8C0] mb-1">
-                    Posted Date
-                  </label>
-                  <select
-                    value={postedWithinDays}
-                    onChange={(e) => setPostedWithinDays(e.target.value)}
-                    className="w-full px-3 py-2 rounded-xl text-xs bg-[#F6F7FC] dark:bg-[#1B2640] border border-[#E5E9F2] dark:border-white/10"
-                  >
-                    <option value="">Any time</option>
-                    <option value="3">Last 3 days</option>
-                    <option value="7">Last 7 days</option>
-                    <option value="14">Last 14 days</option>
-                    <option value="30">Last 30 days</option>
-                  </select>
-                </div>
+                    <span className="text-[#66758D] dark:text-[#9AA8C0]">{chip.categoryLabel}:</span>
+                    <span className="font-medium">{chip.displayLabel}</span>
+                    <button
+                      type="button"
+                      onClick={() => removeFilterChip(chip)}
+                      aria-label={`Remove ${chip.categoryLabel} filter ${chip.displayLabel}`}
+                      className="p-0.5 rounded hover:bg-black/10 dark:hover:bg-white/10 text-[#66758D] dark:text-[#9AA8C0] hover:text-[#182238] dark:hover:text-[#F4F6FF] cursor-pointer"
+                    >
+                      <X className="w-3 h-3" />
+                    </button>
+                  </span>
+                ))}
+                <button
+                  type="button"
+                  onClick={clearAllFilters}
+                  className="ml-auto inline-flex items-center gap-1 text-xs font-semibold text-[#6653E8] dark:text-[#38D9F5] hover:underline cursor-pointer whitespace-nowrap"
+                >
+                  <RotateCcw className="w-3 h-3" />
+                  <span>Clear All Filters</span>
+                </button>
               </div>
             )}
           </form>
 
           {/* Source & Provider Notice */}
-          {(notice || providersUsed.length > 0) && (
+          {!error && (notice || providersUsed.length > 0) && (
             <div className="px-4 py-3 rounded-xl bg-white dark:bg-[#131B2E] border border-[#E5E9F2] dark:border-white/10 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs text-[#66758D] dark:text-[#9AA8C0]">
               <div className="flex items-start gap-2">
                 <Info className="w-4 h-4 text-[#38D9F5] shrink-0 mt-0.5" />
@@ -387,19 +678,16 @@ export default function SmartJobSearchView({
               </div>
               {providersUsed.length > 0 && (
                 <span className="font-mono tabular-nums shrink-0 text-[#182238] dark:text-[#F4F6FF]">
-                  {jobs.length} live roles · {providersUsed.join(' / ')}
+                  {hasActiveFilters
+                    ? `${filteredJobs.length} of ${jobs.length} live roles`
+                    : `${jobs.length} live roles`}{' '}
+                  · {providersUsed.join(' / ')}
                 </span>
               )}
             </div>
           )}
 
-          {error && (
-            <div className="p-4 rounded-xl bg-[#FF7185]/10 border border-[#FF7185]/30 text-xs text-[#D63354] dark:text-[#FF7185]">
-              {error}
-            </div>
-          )}
-
-          {/* Results List */}
+          {/* Mutually Exclusive Results States: Loading | API Error | Empty API Results | Filtered Empty | Results */}
           {loading ? (
             <div className="grid grid-cols-1 lg:grid-cols-2 gap-4 animate-pulse">
               {[1, 2, 3, 4].map((n) => (
@@ -409,16 +697,115 @@ export default function SmartJobSearchView({
                 />
               ))}
             </div>
+          ) : error ? (
+            <div
+              role="alert"
+              className="p-6 sm:p-8 rounded-2xl bg-[#FF7185]/10 border border-[#FF7185]/30 text-center space-y-3"
+            >
+              <div className="w-10 h-10 rounded-xl bg-[#FF7185]/15 text-[#D63354] dark:text-[#FF7185] mx-auto flex items-center justify-center">
+                <AlertCircle className="w-5 h-5" />
+              </div>
+              <div className="space-y-1">
+                <p className="text-sm font-semibold text-[#D63354] dark:text-[#FF7185]">
+                  Unable to load job listings
+                </p>
+                <p className="text-xs text-[#D63354]/90 dark:text-[#FF7185]/90 max-w-md mx-auto">
+                  {error}
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => runSearch()}
+                className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl text-xs font-semibold bg-white dark:bg-[#131B2E] border border-[#FF7185]/30 text-[#182238] dark:text-[#F4F6FF] hover:opacity-90 cursor-pointer"
+              >
+                <RotateCcw className="w-3.5 h-3.5" />
+                <span>Try Again</span>
+              </button>
+            </div>
           ) : jobs.length === 0 ? (
-            <div className="p-10 rounded-2xl bg-white dark:bg-[#131B2E] border border-[#E5E9F2] dark:border-white/10 text-center space-y-2">
-              <p className="text-sm font-semibold">No matching live job listings found</p>
-              <p className="text-xs text-[#66758D] dark:text-[#9AA8C0] max-w-md mx-auto">
-                Try broadening your keywords, removing strict salary or work mode filters, or searching a broader title.
-              </p>
+            <div className="p-8 sm:p-10 rounded-2xl bg-white dark:bg-[#131B2E] border border-[#E5E9F2] dark:border-white/10 text-center space-y-3">
+              <div className="w-10 h-10 rounded-xl bg-[#EEF1F8] dark:bg-[#1B2640] text-[#66758D] dark:text-[#9AA8C0] mx-auto flex items-center justify-center">
+                <Search className="w-5 h-5" />
+              </div>
+              <div className="space-y-1">
+                <p className="text-sm font-semibold">No live job listings found for this search</p>
+                <p className="text-xs text-[#66758D] dark:text-[#9AA8C0] max-w-md mx-auto">
+                  The job providers returned no listings for your current title or location. Try a broader job title or remove the location filter.
+                </p>
+              </div>
+              {location.trim() && (
+                <div className="pt-1">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setLocation('');
+                      runSearch(undefined, { loc: '' });
+                    }}
+                    className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl text-xs font-semibold bg-[#EEF1F8] dark:bg-[#1B2640] text-[#182238] dark:text-[#F4F6FF] hover:opacity-90 cursor-pointer"
+                  >
+                    <X className="w-3.5 h-3.5" />
+                    <span>Clear Location & Search Again</span>
+                  </button>
+                </div>
+              )}
+            </div>
+          ) : filteredJobs.length === 0 ? (
+            <div className="p-8 sm:p-10 rounded-2xl bg-white dark:bg-[#131B2E] border border-[#E5E9F2] dark:border-white/10 text-center space-y-4">
+              <div className="w-10 h-10 rounded-xl bg-[#6653E8]/10 dark:bg-[#7865F5]/15 text-[#6653E8] dark:text-[#A78BFA] mx-auto flex items-center justify-center">
+                <SlidersHorizontal className="w-5 h-5" />
+              </div>
+              <div className="space-y-1.5">
+                <p className="text-sm font-semibold">
+                  {filters.matchMode === 'all'
+                    ? 'No jobs match all your selected filters. Try adjusting or removing some filters.'
+                    : 'No jobs match any of your selected filters. Try adjusting or clearing your filters.'}
+                </p>
+                <p className="text-xs text-[#66758D] dark:text-[#9AA8C0] max-w-md mx-auto">
+                  {jobs.length} live {jobs.length === 1 ? 'role was' : 'roles were'} found for this search before filters were applied. Remove an individual filter below or reset all filters.
+                </p>
+              </div>
+
+              {activeChips.length > 0 && (
+                <div className="flex flex-wrap items-center justify-center gap-2 max-w-2xl mx-auto pt-1">
+                  {activeChips.map((chip) => (
+                    <button
+                      key={chip.id}
+                      type="button"
+                      onClick={() => removeFilterChip(chip)}
+                      className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs bg-[#EEF1F8] dark:bg-[#1B2640] border border-[#E5E9F2] dark:border-white/10 text-[#182238] dark:text-[#F4F6FF] hover:border-[#FF7185]/50 cursor-pointer"
+                      title={`Remove ${chip.categoryLabel}: ${chip.displayLabel}`}
+                    >
+                      <span className="text-[#66758D] dark:text-[#9AA8C0]">{chip.categoryLabel}:</span>
+                      <span className="font-medium">{chip.displayLabel}</span>
+                      <X className="w-3 h-3 text-[#66758D] dark:text-[#9AA8C0]" />
+                    </button>
+                  ))}
+                </div>
+              )}
+
+              <div className="flex flex-wrap items-center justify-center gap-2.5 pt-1">
+                <button
+                  type="button"
+                  onClick={clearAllFilters}
+                  className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl text-xs font-semibold text-white cp-btn-primary hover:opacity-95 cursor-pointer"
+                >
+                  <RotateCcw className="w-3.5 h-3.5" />
+                  <span>Clear All Filters</span>
+                </button>
+                {filters.matchMode === 'all' && activeCategoryCount >= 2 && (
+                  <button
+                    type="button"
+                    onClick={() => setFilters((prev) => ({ ...prev, matchMode: 'any' }))}
+                    className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl text-xs font-semibold bg-[#EEF1F8] dark:bg-[#1B2640] text-[#182238] dark:text-[#F4F6FF] hover:opacity-90 cursor-pointer"
+                  >
+                    <span>Switch to Match Any</span>
+                  </button>
+                )}
+              </div>
             </div>
           ) : (
             <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
-              {jobs.map((job) => (
+              {filteredJobs.map((job) => (
                 <article
                   key={job.external_id}
                   className="p-5 rounded-2xl bg-white dark:bg-[#131B2E] border border-[#E5E9F2] dark:border-white/10 flex flex-col justify-between gap-4 hover:border-[#7865F5]/40 transition-colors"
