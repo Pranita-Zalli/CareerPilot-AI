@@ -12,7 +12,7 @@ Built with a modern React and Node.js architecture, CareerPilot AI combines AI-d
 
 Explore CareerPilot AI here:
 
-[CareerPilot AI – Live Application](careerpilotapp.up.railway.app)
+[CareerPilot AI – Live Application](https://careerpilot-ai.up.railway.app)
 
 ---
 
