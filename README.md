@@ -8,11 +8,11 @@ Built with a modern React and Node.js architecture, CareerPilot AI combines AI-d
 
 ---
 
-## 🎥 Project Demo
+## 🚀 Live Demo
 
-Watch the complete project demonstration:
+Explore CareerPilot AI here:
 
-[▶ Watch CareerPilot AI Demo](https://drive.google.com/file/d/1CP22kA-w0UVG2GH78iTozRV77KocfwAa/view?usp=drive_link)
+[CareerPilot AI – Live Application](YOUR_DEPLOYED_URL)
 
 ---
 
