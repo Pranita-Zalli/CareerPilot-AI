@@ -63,6 +63,7 @@ export async function apiRequest<T>(
     method?: string;
     body?: unknown;
     formData?: FormData;
+    timeoutMs?: number;
   } = {},
   hasRetriedCsrf = false
 ): Promise<T> {
@@ -85,12 +86,37 @@ export async function apiRequest<T>(
     body = JSON.stringify(options.body);
   }
 
-  const res = await fetch(`/api${path}`, {
-    method,
-    headers,
-    body,
-    credentials: 'same-origin',
-  });
+  const controller = options.timeoutMs ? new AbortController() : null;
+  const timeoutId =
+    controller && options.timeoutMs
+      ? window.setTimeout(() => controller.abort(), options.timeoutMs)
+      : null;
+
+  let res: Response;
+  try {
+    res = await fetch(`/api${path}`, {
+      method,
+      headers,
+      body,
+      credentials: 'same-origin',
+      signal: controller?.signal,
+    });
+  } catch (err: unknown) {
+    if (err instanceof DOMException && err.name === 'AbortError') {
+      throw new ApiError(
+        'The request took too long and timed out. Please try again.',
+        504
+      );
+    }
+    throw new ApiError(
+      'Unable to reach the server. Please check your connection and try again.',
+      0
+    );
+  } finally {
+    if (timeoutId !== null) {
+      window.clearTimeout(timeoutId);
+    }
+  }
 
   const text = await res.text();
   let data: Record<string, unknown> = {};

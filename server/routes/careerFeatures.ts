@@ -11,6 +11,7 @@ import {
   evaluateInterviewAnswerWithAI,
   generateCareerRoadmapWithAI,
   generateInterviewQuestionWithAI,
+  withPromiseTimeout,
 } from '../services/aiService';
 import { searchJobs } from '../services/jobSearchService';
 import {
@@ -18,7 +19,7 @@ import {
   CompanyResearchError,
   normalizeCompanyResearchPayload,
 } from '../services/companyResearchService';
-import { extractResumeFileText } from '../services/fileExtractService';
+import { extractResumeFileText, FileValidationError } from '../services/fileExtractService';
 import {
   assistantChatLimiter,
   companyResearchLimiter,
@@ -53,6 +54,15 @@ function formatResumeRow(row: Record<string, unknown>) {
 
 function formatAnalysisRow(row: Record<string, unknown>) {
   const details = safeJsonParse<Record<string, unknown>>(String(row.analysis_json ?? '{}'), {});
+  const rawSections =
+    details.section_scores && typeof details.section_scores === 'object'
+      ? (details.section_scores as Record<string, unknown>)
+      : {};
+  const rawJd =
+    details.jd_comparison && typeof details.jd_comparison === 'object'
+      ? (details.jd_comparison as Record<string, unknown>)
+      : null;
+
   return {
     id: Number(row.id),
     user_id: Number(row.user_id),
@@ -63,20 +73,27 @@ function formatAnalysisRow(row: Record<string, unknown>) {
     overall_score: Number(row.overall_score ?? 0),
     ats_score: Number(row.ats_score ?? 0),
     role_match_score: row.role_match_score !== null && row.role_match_score !== undefined ? Number(row.role_match_score) : null,
-    section_scores: (details.section_scores as Record<string, number>) ?? {
-      structure: 0,
-      skills: 0,
-      experience: 0,
-      education: 0,
-      projects: 0,
-      keywords: 0,
+    section_scores: {
+      structure: clampInt(rawSections.structure, 0, 100, 0),
+      skills: clampInt(rawSections.skills, 0, 100, 0),
+      experience: clampInt(rawSections.experience, 0, 100, 0),
+      education: clampInt(rawSections.education, 0, 100, 0),
+      projects: clampInt(rawSections.projects, 0, 100, 0),
+      keywords: clampInt(rawSections.keywords, 0, 100, 0),
     },
-    strengths: Array.isArray(details.strengths) ? details.strengths : [],
-    weaknesses: Array.isArray(details.weaknesses) ? details.weaknesses : [],
-    formatting_issues: Array.isArray(details.formatting_issues) ? details.formatting_issues : [],
-    missing_keywords: Array.isArray(details.missing_keywords) ? details.missing_keywords : [],
-    improvement_suggestions: Array.isArray(details.improvement_suggestions) ? details.improvement_suggestions : [],
-    jd_comparison: (details.jd_comparison as Record<string, unknown> | null) ?? null,
+    strengths: Array.isArray(details.strengths) ? details.strengths.map(String) : [],
+    weaknesses: Array.isArray(details.weaknesses) ? details.weaknesses.map(String) : [],
+    formatting_issues: Array.isArray(details.formatting_issues) ? details.formatting_issues.map(String) : [],
+    missing_keywords: Array.isArray(details.missing_keywords) ? details.missing_keywords.map(String) : [],
+    improvement_suggestions: Array.isArray(details.improvement_suggestions) ? details.improvement_suggestions.map(String) : [],
+    jd_comparison: rawJd
+      ? {
+          missing_skills: Array.isArray(rawJd.missing_skills) ? rawJd.missing_skills.map(String) : [],
+          experience_gaps: Array.isArray(rawJd.experience_gaps) ? rawJd.experience_gaps.map(String) : [],
+          suggested_changes: Array.isArray(rawJd.suggested_changes) ? rawJd.suggested_changes.map(String) : [],
+          match_summary: typeof rawJd.match_summary === 'string' ? rawJd.match_summary : '',
+        }
+      : null,
     is_ai_generated: true,
     created_at: String(row.created_at ?? ''),
   };
@@ -830,13 +847,27 @@ router.post('/resumes/analyze', requireAuth, resumeAnalysisLimiter, upload.singl
       const extracted = await extractResumeFileText(req.file);
       resumeText = extracted.text;
       resumeTitle = req.file.originalname.slice(0, 140);
-      const info = db
+      const safeFileName = req.file.originalname.slice(0, 200);
+      // Avoid creating duplicate uploaded resume records when a user retries the same file
+      const recentDuplicate = db
         .prepare(
-          `INSERT INTO resumes (user_id, title, source_type, file_name, raw_text)
-           VALUES (?, ?, 'uploaded', ?, ?)`
+          `SELECT id FROM resumes
+           WHERE user_id = ? AND source_type = 'uploaded' AND file_name = ? AND raw_text = ?
+           ORDER BY id DESC LIMIT 1`
         )
-        .run(userId, resumeTitle, req.file.originalname.slice(0, 200), resumeText);
-      resumeId = Number(info.lastInsertRowid);
+        .get(userId, safeFileName, resumeText) as { id: number } | undefined;
+
+      if (recentDuplicate) {
+        resumeId = recentDuplicate.id;
+      } else {
+        const info = db
+          .prepare(
+            `INSERT INTO resumes (user_id, title, source_type, file_name, raw_text)
+             VALUES (?, ?, 'uploaded', ?, ?)`
+          )
+          .run(userId, resumeTitle, safeFileName, resumeText);
+        resumeId = Number(info.lastInsertRowid);
+      }
     } else if (resumeId) {
       const existing = db
         .prepare('SELECT id, title, raw_text FROM resumes WHERE id = ? AND user_id = ?')
@@ -856,11 +887,15 @@ router.post('/resumes/analyze', requireAuth, resumeAnalysisLimiter, upload.singl
       return;
     }
 
-    const aiResult = await analyzeResumeWithAI({
-      resumeText,
-      jobDescription,
-      targetRole,
-    });
+    const aiResult = await withPromiseTimeout(
+      analyzeResumeWithAI({
+        resumeText,
+        jobDescription,
+        targetRole,
+      }),
+      55000,
+      'ATS resume analysis'
+    );
 
     const overallScore = clampInt(aiResult.overall_score, 0, 100, 70);
     const atsScore = clampInt(aiResult.ats_score, 0, 100, 70);
@@ -891,11 +926,32 @@ router.post('/resumes/analyze', requireAuth, resumeAnalysisLimiter, upload.singl
       .prepare('SELECT * FROM resume_analysis WHERE id = ? AND user_id = ?')
       .get(Number(info.lastInsertRowid), userId) as Record<string, unknown>;
 
-    res.status(201).json({ analysis: formatAnalysisRow(row), extracted_text: resumeText });
+    if (!res.headersSent) {
+      res.status(201).json({ analysis: formatAnalysisRow(row), extracted_text: resumeText });
+    }
   } catch (err: unknown) {
-    const message = err instanceof Error ? err.message : 'Resume analysis failed.';
-    const status = message.includes('Unsupported') || message.includes('Invalid') || message.includes('exceeds') || message.includes('extract') ? 400 : 502;
-    res.status(status).json({ error: message });
+    if (res.headersSent) return;
+    if (err instanceof FileValidationError) {
+      res.status(err.statusCode).json({ error: err.message });
+      return;
+    }
+    if (err instanceof AiServiceError) {
+      res.status(err.statusCode).json({ error: err.message });
+      return;
+    }
+    const rawMsg = err instanceof Error ? err.message : 'Resume analysis failed.';
+    if (rawMsg.toLowerCase().includes('timed out')) {
+      res.status(504).json({
+        error: 'Resume analysis timed out due to high AI demand. Please click Retry to try again.',
+      });
+      return;
+    }
+    const isClientValidation =
+      rawMsg.includes('Unsupported') ||
+      rawMsg.includes('Invalid') ||
+      rawMsg.includes('exceeds') ||
+      rawMsg.includes('extract');
+    res.status(isClientValidation ? 400 : 502).json({ error: rawMsg });
   }
 });
 

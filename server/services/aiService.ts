@@ -317,88 +317,280 @@ async function callGroqJson<T>(systemPrompt: string, userPrompt: string): Promis
   }
 }
 
+function parseAiJsonObject(rawText: string | undefined | null): Record<string, unknown> {
+  const trimmed = (rawText ?? '').trim();
+  if (!trimmed) {
+    throw new AiServiceError('The AI service returned an empty analysis response. Please try again.', 502, true);
+  }
+  const withoutFences = trimmed
+    .replace(/^```(?:json)?\s*/i, '')
+    .replace(/\s*```$/i, '')
+    .trim();
+
+  try {
+    const parsed = JSON.parse(withoutFences);
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+      return parsed as Record<string, unknown>;
+    }
+  } catch {
+    const start = withoutFences.indexOf('{');
+    const end = withoutFences.lastIndexOf('}');
+    if (start !== -1 && end > start) {
+      try {
+        const extracted = JSON.parse(withoutFences.slice(start, end + 1));
+        if (extracted && typeof extracted === 'object' && !Array.isArray(extracted)) {
+          return extracted as Record<string, unknown>;
+        }
+      } catch {
+        // fall through
+      }
+    }
+  }
+  throw new AiServiceError(
+    'The AI returned an unexpected response format. Please retry the analysis.',
+    502,
+    true
+  );
+}
+
+function cleanResumePromptText(text: string, maxChars: number): string {
+  return text
+    .replace(/\u0000/g, '')
+    .replace(/\r\n?/g, '\n')
+    .replace(/[ \t]+/g, ' ')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim()
+    .slice(0, maxChars);
+}
+
+function toCleanStringArray(val: unknown, maxItems = 10): string[] {
+  if (!Array.isArray(val)) return [];
+  return val
+    .map((item) => (typeof item === 'string' ? item.trim() : ''))
+    .filter(Boolean)
+    .slice(0, maxItems);
+}
+
+function toBoundedScore(val: unknown, fallback = 0): number {
+  const num = Number(val);
+  if (!Number.isFinite(num)) return fallback;
+  return Math.max(0, Math.min(100, Math.round(num)));
+}
+
+function validateAndNormalizeResumeAnalysis(
+  raw: Record<string, unknown>,
+  hasJd: boolean
+) {
+  const overallNum = Number(raw.overall_score);
+  const atsNum = Number(raw.ats_score);
+  if (!Number.isFinite(overallNum) || !Number.isFinite(atsNum)) {
+    throw new AiServiceError(
+      'The AI returned an incomplete resume score report. Please retry the analysis.',
+      502,
+      true
+    );
+  }
+
+  const rawSections =
+    raw.section_scores && typeof raw.section_scores === 'object'
+      ? (raw.section_scores as Record<string, unknown>)
+      : {};
+
+  const section_scores = {
+    structure: toBoundedScore(rawSections.structure, toBoundedScore(atsNum)),
+    skills: toBoundedScore(rawSections.skills, toBoundedScore(overallNum)),
+    experience: toBoundedScore(rawSections.experience, toBoundedScore(overallNum)),
+    education: toBoundedScore(rawSections.education, toBoundedScore(overallNum)),
+    projects: toBoundedScore(rawSections.projects, toBoundedScore(overallNum)),
+    keywords: toBoundedScore(rawSections.keywords, toBoundedScore(atsNum)),
+  };
+
+  let role_match_score: number | null = null;
+  let jd_comparison: {
+    missing_skills: string[];
+    experience_gaps: string[];
+    suggested_changes: string[];
+    match_summary: string;
+  } | null = null;
+
+  if (hasJd) {
+    role_match_score = Number.isFinite(Number(raw.role_match_score))
+      ? toBoundedScore(raw.role_match_score)
+      : toBoundedScore(overallNum);
+    const rawJd =
+      raw.jd_comparison && typeof raw.jd_comparison === 'object'
+        ? (raw.jd_comparison as Record<string, unknown>)
+        : {};
+    jd_comparison = {
+      missing_skills: toCleanStringArray(rawJd.missing_skills, 12),
+      experience_gaps: toCleanStringArray(rawJd.experience_gaps, 8),
+      suggested_changes: toCleanStringArray(rawJd.suggested_changes, 8),
+      match_summary:
+        typeof rawJd.match_summary === 'string' && rawJd.match_summary.trim()
+          ? rawJd.match_summary.trim()
+          : 'Role match summary generated based on supplied job description.',
+    };
+  }
+
+  return {
+    overall_score: toBoundedScore(overallNum),
+    ats_score: toBoundedScore(atsNum),
+    role_match_score,
+    section_scores,
+    strengths: toCleanStringArray(raw.strengths, 8),
+    weaknesses: toCleanStringArray(raw.weaknesses, 8),
+    formatting_issues: toCleanStringArray(raw.formatting_issues, 8),
+    missing_keywords: toCleanStringArray(raw.missing_keywords, 12),
+    improvement_suggestions: toCleanStringArray(raw.improvement_suggestions, 8),
+    jd_comparison,
+  };
+}
+
 export async function analyzeResumeWithAI(params: {
   resumeText: string;
   jobDescription?: string;
   targetRole?: string;
 }) {
-  const ai = getGeminiClient();
-  const hasJd = Boolean(params.jobDescription && params.jobDescription.trim().length > 20);
+  const cleanedResume = cleanResumePromptText(params.resumeText, 12000);
+  const cleanedJd = params.jobDescription ? cleanResumePromptText(params.jobDescription, 5000) : '';
+  const hasJd = cleanedJd.length > 20;
+
+  const systemInstruction = hasJd
+    ? 'You are a senior technical recruiter and ATS specialist. Return strict JSON evaluating ATS compatibility, section scores (0-100), concise strengths (3-5 items), weaknesses (3-5 items), formatting_issues (0-5 items), missing_keywords (4-10 items), improvement_suggestions (3-6 concrete items), role_match_score (0-100), and jd_comparison (missing_skills, experience_gaps, suggested_changes, concise 2-sentence match_summary). Base every observation strictly on the resume and job description.'
+    : 'You are a senior technical recruiter and ATS specialist. Return strict JSON evaluating ATS compatibility, section scores (0-100), concise strengths (3-5 items), weaknesses (3-5 items), formatting_issues (0-5 items), missing_keywords (4-10 role-relevant skills/keywords), and improvement_suggestions (3-6 concrete items). Base every observation strictly on evidence present in the resume text.';
 
   const prompt = [
-    'Evaluate the following resume honestly and thoroughly for ATS compatibility, structure, skills, education, experience, projects, and keyword strength.',
     params.targetRole ? `Target Role: ${params.targetRole}` : '',
-    hasJd ? `Target Job Description:\n${params.jobDescription}` : 'No target job description supplied.',
-    `Resume Content:\n${params.resumeText.slice(0, 18000)}`,
-    'Base every score and observation strictly on evidence present in the resume text. Do not invent credentials.',
+    hasJd ? `Target Job Description:\n${cleanedJd}` : '',
+    `Resume Content:\n${cleanedResume}`,
   ]
     .filter(Boolean)
     .join('\n\n');
 
-  const response = await withRetry(() =>
-    ai.models.generateContent({
-      model: DEFAULT_MODEL,
-      contents: prompt,
-      config: {
-        systemInstruction:
-          'You are a senior technical recruiter and ATS specialist. Provide objective, constructive, evidence-based resume evaluations in strict JSON.',
-        thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
-        responseMimeType: 'application/json',
-        responseSchema: {
-          type: Type.OBJECT,
-          properties: {
-            overall_score: { type: Type.INTEGER },
-            ats_score: { type: Type.INTEGER },
-            role_match_score: { type: Type.INTEGER },
-            section_scores: {
-              type: Type.OBJECT,
-              properties: {
-                structure: { type: Type.INTEGER },
-                skills: { type: Type.INTEGER },
-                experience: { type: Type.INTEGER },
-                education: { type: Type.INTEGER },
-                projects: { type: Type.INTEGER },
-                keywords: { type: Type.INTEGER },
-              },
-              required: ['structure', 'skills', 'experience', 'education', 'projects', 'keywords'],
-            },
-            strengths: { type: Type.ARRAY, items: { type: Type.STRING } },
-            weaknesses: { type: Type.ARRAY, items: { type: Type.STRING } },
-            formatting_issues: { type: Type.ARRAY, items: { type: Type.STRING } },
-            missing_keywords: { type: Type.ARRAY, items: { type: Type.STRING } },
-            improvement_suggestions: { type: Type.ARRAY, items: { type: Type.STRING } },
-            jd_comparison: {
-              type: Type.OBJECT,
-              properties: {
-                missing_skills: { type: Type.ARRAY, items: { type: Type.STRING } },
-                experience_gaps: { type: Type.ARRAY, items: { type: Type.STRING } },
-                suggested_changes: { type: Type.ARRAY, items: { type: Type.STRING } },
-                match_summary: { type: Type.STRING },
-              },
-              required: ['missing_skills', 'experience_gaps', 'suggested_changes', 'match_summary'],
-            },
-          },
-          required: [
-            'overall_score',
-            'ats_score',
-            'section_scores',
-            'strengths',
-            'weaknesses',
-            'formatting_issues',
-            'missing_keywords',
-            'improvement_suggestions',
-          ],
-        },
+  // Build schema dynamically: omit jd_comparison & role_match_score when no JD is supplied to avoid wasted tokens/latency
+  const schemaProperties: Record<string, unknown> = {
+    overall_score: { type: Type.INTEGER },
+    ats_score: { type: Type.INTEGER },
+    section_scores: {
+      type: Type.OBJECT,
+      properties: {
+        structure: { type: Type.INTEGER },
+        skills: { type: Type.INTEGER },
+        experience: { type: Type.INTEGER },
+        education: { type: Type.INTEGER },
+        projects: { type: Type.INTEGER },
+        keywords: { type: Type.INTEGER },
       },
-    })
-  );
+      required: ['structure', 'skills', 'experience', 'education', 'projects', 'keywords'],
+    },
+    strengths: { type: Type.ARRAY, items: { type: Type.STRING } },
+    weaknesses: { type: Type.ARRAY, items: { type: Type.STRING } },
+    formatting_issues: { type: Type.ARRAY, items: { type: Type.STRING } },
+    missing_keywords: { type: Type.ARRAY, items: { type: Type.STRING } },
+    improvement_suggestions: { type: Type.ARRAY, items: { type: Type.STRING } },
+  };
 
-  const parsed = JSON.parse((response.text ?? '{}').trim());
-  if (!hasJd) {
-    parsed.role_match_score = null;
-    parsed.jd_comparison = null;
+  const requiredFields = [
+    'overall_score',
+    'ats_score',
+    'section_scores',
+    'strengths',
+    'weaknesses',
+    'formatting_issues',
+    'missing_keywords',
+    'improvement_suggestions',
+  ];
+
+  if (hasJd) {
+    schemaProperties.role_match_score = { type: Type.INTEGER };
+    schemaProperties.jd_comparison = {
+      type: Type.OBJECT,
+      properties: {
+        missing_skills: { type: Type.ARRAY, items: { type: Type.STRING } },
+        experience_gaps: { type: Type.ARRAY, items: { type: Type.STRING } },
+        suggested_changes: { type: Type.ARRAY, items: { type: Type.STRING } },
+        match_summary: { type: Type.STRING },
+      },
+      required: ['missing_skills', 'experience_gaps', 'suggested_changes', 'match_summary'],
+    };
+    requiredFields.push('role_match_score', 'jd_comparison');
   }
-  return parsed;
+
+  let rawParsed: Record<string, unknown> | null = null;
+  let lastError: unknown = null;
+
+  if (isGeminiConfigured()) {
+    const ai = getGeminiClient();
+    const geminiAttempts: Array<{
+      model: string;
+      thinkingLevel: ThinkingLevel;
+      timeoutMs: number;
+      maxRetries: number;
+    }> = [
+      { model: DEFAULT_MODEL, thinkingLevel: ThinkingLevel.LOW, timeoutMs: 22000, maxRetries: 1 },
+      { model: FALLBACK_MODEL, thinkingLevel: ThinkingLevel.MINIMAL, timeoutMs: 20000, maxRetries: 1 },
+    ];
+
+    for (const cfg of geminiAttempts) {
+      try {
+        const response = await withRetry(
+          () =>
+            withPromiseTimeout(
+              ai.models.generateContent({
+                model: cfg.model,
+                contents: prompt,
+                config: {
+                  systemInstruction,
+                  thinkingConfig: { thinkingLevel: cfg.thinkingLevel },
+                  responseMimeType: 'application/json',
+                  responseSchema: {
+                    type: Type.OBJECT,
+                    properties: schemaProperties,
+                    required: requiredFields,
+                  },
+                },
+              }),
+              cfg.timeoutMs,
+              `Gemini Resume Analysis (${cfg.model})`
+            ),
+          { maxRetries: cfg.maxRetries, baseDelayMs: 800, formatError: false }
+        );
+        rawParsed = parseAiJsonObject(response.text);
+        break;
+      } catch (err: unknown) {
+        lastError = err;
+        if (isPermanentAiError(err)) {
+          throw formatAiError(err);
+        }
+      }
+    }
+  }
+
+  if (!rawParsed && isGroqConfigured()) {
+    const groqSchemaHint = hasJd
+      ? 'Return JSON with keys: overall_score (0-100), ats_score (0-100), role_match_score (0-100), section_scores ({structure,skills,experience,education,projects,keywords}), strengths (string[]), weaknesses (string[]), formatting_issues (string[]), missing_keywords (string[]), improvement_suggestions (string[]), jd_comparison ({missing_skills,experience_gaps,suggested_changes,match_summary}).'
+      : 'Return JSON with keys: overall_score (0-100), ats_score (0-100), section_scores ({structure,skills,experience,education,projects,keywords}), strengths (string[]), weaknesses (string[]), formatting_issues (string[]), missing_keywords (string[]), improvement_suggestions (string[]).';
+    const groqRes = await callGroqJson<Record<string, unknown>>(
+      `${systemInstruction} ${groqSchemaHint}`,
+      prompt
+    );
+    if (groqRes && typeof groqRes === 'object') {
+      rawParsed = groqRes;
+    }
+  }
+
+  if (!rawParsed) {
+    if (lastError) {
+      throw formatAiError(lastError);
+    }
+    throw new AiServiceError(
+      'No AI provider is configured. Please verify GEMINI_API_KEY or GROQ_API_KEY in Settings > Secrets.',
+      503,
+      false
+    );
+  }
+
+  return validateAndNormalizeResumeAnalysis(rawParsed, hasJd);
 }
 
 export async function assistResumeBuilderWithAI(params: {

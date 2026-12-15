@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   Upload,
   FileText,
@@ -8,10 +8,15 @@ import {
   CheckCircle2,
   AlertTriangle,
   Target,
+  Loader2,
+  RefreshCw,
 } from 'lucide-react';
 import { jsPDF } from 'jspdf';
 import { apiRequest } from '../lib/api';
 import type { ResumeAnalysisResult, ResumeRecord, UserProfile } from '../types/career';
+
+const MAX_UPLOAD_BYTES = 8 * 1024 * 1024; // 8 MB
+const ANALYZE_CLIENT_TIMEOUT_MS = 65000;
 
 interface ResumeAnalyzerViewProps {
   profile: UserProfile;
@@ -31,7 +36,12 @@ export default function ResumeAnalyzerView({ profile, onDataChanged }: ResumeAna
   const [jobDescription, setJobDescription] = useState('');
 
   const [loading, setLoading] = useState(false);
+  const [loadingStage, setLoadingStage] = useState<string>('');
   const [error, setError] = useState<string | null>(null);
+  const [canRetry, setCanRetry] = useState(false);
+  const inFlightRef = useRef(false);
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const stageTimersRef = useRef<number[]>([]);
 
   async function loadData() {
     try {
@@ -52,21 +62,93 @@ export default function ResumeAnalyzerView({ profile, onDataChanged }: ResumeAna
     }
   }
 
+  function clearStageTimers() {
+    for (const id of stageTimersRef.current) {
+      window.clearTimeout(id);
+    }
+    stageTimersRef.current = [];
+  }
+
   useEffect(() => {
     loadData();
+    return () => {
+      clearStageTimers();
+    };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  async function handleAnalyze(e: React.FormEvent) {
-    e.preventDefault();
+  function validateSelectedFile(selectedFile: File): string | null {
+    if (selectedFile.size === 0) {
+      return 'The selected file is empty. Please choose a valid PDF, DOCX, or TXT resume.';
+    }
+    if (selectedFile.size > MAX_UPLOAD_BYTES) {
+      return 'File exceeds the 8 MB maximum size limit. Please upload a smaller resume file.';
+    }
+    const lower = selectedFile.name.toLowerCase().trim();
+    if (lower.endsWith('.doc') && !lower.endsWith('.docx')) {
+      return 'Legacy .doc files are not supported. Please save your resume as .docx or .pdf and upload again.';
+    }
+    const allowedExt = lower.endsWith('.pdf') || lower.endsWith('.docx') || lower.endsWith('.txt');
+    const allowedMime =
+      selectedFile.type === 'application/pdf' ||
+      selectedFile.type === 'application/vnd.openxmlformats-officedocument.wordprocessingml.document' ||
+      selectedFile.type === 'text/plain';
+    if (!allowedExt && !allowedMime) {
+      return 'Unsupported file type. Please upload a PDF, DOCX, or TXT resume.';
+    }
+    return null;
+  }
+
+  async function runAnalysis() {
+    if (inFlightRef.current) return;
+
     setError(null);
+    setCanRetry(false);
+
+    if (inputMode === 'upload') {
+      if (!file) {
+        setError('Please choose a PDF, DOCX, or TXT resume file to upload.');
+        return;
+      }
+      const fileError = validateSelectedFile(file);
+      if (fileError) {
+        setError(fileError);
+        return;
+      }
+    } else if (inputMode === 'saved') {
+      if (!selectedResumeId) {
+        setError('Please select a saved resume.');
+        return;
+      }
+    } else if (pastedText.trim().length < 40) {
+      setError('Please paste at least 40 characters of resume text.');
+      return;
+    }
+
+    inFlightRef.current = true;
     setLoading(true);
+    clearStageTimers();
+
+    if (inputMode === 'upload') {
+      setLoadingStage('Extracting resume content...');
+      stageTimersRef.current.push(
+        window.setTimeout(() => {
+          setLoadingStage('Analyzing resume for ATS compatibility...');
+        }, 1200)
+      );
+    } else {
+      setLoadingStage('Analyzing resume for ATS compatibility...');
+    }
+
+    stageTimersRef.current.push(
+      window.setTimeout(() => {
+        setLoadingStage('Still analyzing resume — complex resumes can take a few extra seconds...');
+      }, 16000)
+    );
+
     try {
       let res: { analysis: ResumeAnalysisResult };
-      if (inputMode === 'upload') {
-        if (!file) {
-          throw new Error('Please choose a PDF, DOCX, or TXT resume file to upload.');
-        }
+      if (inputMode === 'upload' && file) {
         const fd = new FormData();
         fd.append('file', file);
         if (targetRole.trim()) fd.append('target_role', targetRole.trim());
@@ -74,11 +156,9 @@ export default function ResumeAnalyzerView({ profile, onDataChanged }: ResumeAna
         res = await apiRequest<{ analysis: ResumeAnalysisResult }>('/resumes/analyze', {
           method: 'POST',
           formData: fd,
+          timeoutMs: ANALYZE_CLIENT_TIMEOUT_MS,
         });
       } else if (inputMode === 'saved') {
-        if (!selectedResumeId) {
-          throw new Error('Please select a saved resume.');
-        }
         res = await apiRequest<{ analysis: ResumeAnalysisResult }>('/resumes/analyze', {
           method: 'POST',
           body: {
@@ -86,11 +166,9 @@ export default function ResumeAnalyzerView({ profile, onDataChanged }: ResumeAna
             target_role: targetRole.trim(),
             job_description: jobDescription.trim(),
           },
+          timeoutMs: ANALYZE_CLIENT_TIMEOUT_MS,
         });
       } else {
-        if (pastedText.trim().length < 40) {
-          throw new Error('Please paste at least 40 characters of resume text.');
-        }
         res = await apiRequest<{ analysis: ResumeAnalysisResult }>('/resumes/analyze', {
           method: 'POST',
           body: {
@@ -99,18 +177,52 @@ export default function ResumeAnalyzerView({ profile, onDataChanged }: ResumeAna
             target_role: targetRole.trim(),
             job_description: jobDescription.trim(),
           },
+          timeoutMs: ANALYZE_CLIENT_TIMEOUT_MS,
         });
       }
 
+      if (!res || !res.analysis || typeof res.analysis.overall_score !== 'number') {
+        throw new Error('The server returned an incomplete analysis report. Please retry.');
+      }
+
       setSelected(res.analysis);
-      setAnalyses((prev) => [res.analysis, ...prev]);
-      setFile(null);
+      setAnalyses((prev) => [res.analysis, ...prev.filter((a) => a.id !== res.analysis.id)]);
+      if (inputMode === 'upload') {
+        setFile(null);
+        if (fileInputRef.current) {
+          fileInputRef.current.value = '';
+        }
+        // Keep saved resume dropdown updated with the newly uploaded resume
+        apiRequest<{ resumes: ResumeRecord[] }>('/resumes')
+          .then((resRes) => {
+            setSavedResumes(resRes.resumes);
+            if (resRes.resumes.length > 0 && !selectedResumeId) {
+              setSelectedResumeId(String(resRes.resumes[0].id));
+            }
+          })
+          .catch(() => {
+            // non-fatal
+          });
+      }
       onDataChanged();
     } catch (err: unknown) {
-      setError(err instanceof Error ? err.message : 'Resume analysis failed.');
+      setError(
+        err instanceof Error
+          ? err.message
+          : 'Resume analysis failed right now. Please try again.'
+      );
+      setCanRetry(true);
     } finally {
+      clearStageTimers();
+      inFlightRef.current = false;
       setLoading(false);
+      setLoadingStage('');
     }
+  }
+
+  async function handleAnalyze(e: React.FormEvent) {
+    e.preventDefault();
+    await runAnalysis();
   }
 
   async function handleDelete(id: number) {
@@ -257,10 +369,21 @@ export default function ResumeAnalyzerView({ profile, onDataChanged }: ResumeAna
                     {file ? `${(file.size / 1024).toFixed(1)} KB ready for extraction` : 'Validated server-side text extraction'}
                   </span>
                   <input
+                    ref={fileInputRef}
                     type="file"
                     accept=".pdf,.docx,.txt,application/pdf,application/vnd.openxmlformats-officedocument.wordprocessingml.document,text/plain"
                     className="hidden"
-                    onChange={(e) => setFile(e.target.files?.[0] ?? null)}
+                    disabled={loading}
+                    onChange={(e) => {
+                      const picked = e.target.files?.[0] ?? null;
+                      setFile(picked);
+                      setError(null);
+                      setCanRetry(false);
+                      if (picked) {
+                        const fileErr = validateSelectedFile(picked);
+                        if (fileErr) setError(fileErr);
+                      }
+                    }}
                   />
                 </label>
               </div>
@@ -333,8 +456,24 @@ export default function ResumeAnalyzerView({ profile, onDataChanged }: ResumeAna
             </div>
 
             {error && (
-              <div className="p-3 rounded-xl bg-[#FF7185]/10 border border-[#FF7185]/30 text-xs text-[#D63354] dark:text-[#FF7185]">
-                {error}
+              <div
+                role="alert"
+                className="p-3 rounded-xl bg-[#FF7185]/10 border border-[#FF7185]/30 text-xs text-[#D63354] dark:text-[#FF7185] flex flex-col sm:flex-row sm:items-center justify-between gap-2.5"
+              >
+                <span>{error}</span>
+                {canRetry && (
+                  <button
+                    type="button"
+                    disabled={loading}
+                    onClick={() => {
+                      void runAnalysis();
+                    }}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold bg-white dark:bg-[#131B2E] text-[#182238] dark:text-[#F4F6FF] border border-[#E5E9F2] dark:border-white/10 hover:opacity-90 disabled:opacity-50 cursor-pointer shrink-0 self-start sm:self-auto"
+                  >
+                    <RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin' : ''}`} />
+                    <span>Retry</span>
+                  </button>
+                )}
               </div>
             )}
 
@@ -343,8 +482,8 @@ export default function ResumeAnalyzerView({ profile, onDataChanged }: ResumeAna
               disabled={loading}
               className="w-full py-2.5 px-4 rounded-xl text-sm font-semibold text-white cp-btn-primary hover:opacity-95 disabled:opacity-50 inline-flex items-center justify-center gap-2 cursor-pointer"
             >
-              <Sparkles className="w-4 h-4" />
-              <span>{loading ? 'Analyzing Resume...' : 'Run ATS & AI Analysis'}</span>
+              {loading ? <Loader2 className="w-4 h-4 animate-spin" /> : <Sparkles className="w-4 h-4" />}
+              <span>{loading ? loadingStage || 'Analyzing Resume...' : 'Run ATS & AI Analysis'}</span>
             </button>
           </form>
 
@@ -393,7 +532,17 @@ export default function ResumeAnalyzerView({ profile, onDataChanged }: ResumeAna
 
         {/* Report Viewer */}
         <div className="lg:col-span-7">
-          {!selected ? (
+          {loading ? (
+            <div className="p-12 rounded-2xl bg-white dark:bg-[#131B2E] border border-[#E5E9F2] dark:border-white/10 text-center space-y-3">
+              <Loader2 className="w-7 h-7 mx-auto animate-spin text-[#6653E8] dark:text-[#38D9F5]" />
+              <p className="text-sm font-semibold">
+                {loadingStage || 'Analyzing resume...'}
+              </p>
+              <p className="text-xs text-[#66758D] dark:text-[#9AA8C0] max-w-md mx-auto">
+                Evaluating ATS compatibility, section scores, missing keywords, and improvement suggestions. Your report will appear automatically as soon as analysis completes.
+              </p>
+            </div>
+          ) : !selected ? (
             <div className="p-12 rounded-2xl bg-white dark:bg-[#131B2E] border border-[#E5E9F2] dark:border-white/10 text-center space-y-2">
               <FileText className="w-7 h-7 mx-auto text-[#6653E8] dark:text-[#38D9F5]" />
               <p className="text-sm font-semibold">No analysis report selected</p>
@@ -453,7 +602,7 @@ export default function ResumeAnalyzerView({ profile, onDataChanged }: ResumeAna
                   Section Breakdown
                 </h4>
                 <div className="grid grid-cols-2 sm:grid-cols-3 gap-3">
-                  {Object.entries(selected.section_scores).map(([key, val]) => (
+                  {Object.entries(selected.section_scores || {}).map(([key, val]) => (
                     <div key={key} className="space-y-1">
                       <div className="flex items-center justify-between text-xs">
                         <span className="capitalize font-medium">{key}</span>
@@ -478,7 +627,7 @@ export default function ResumeAnalyzerView({ profile, onDataChanged }: ResumeAna
                     <span>Strengths</span>
                   </h4>
                   <ul className="space-y-1.5 text-xs leading-relaxed list-disc pl-4">
-                    {selected.strengths.map((s, i) => (
+                    {(selected.strengths ?? []).map((s, i) => (
                       <li key={i}>{s}</li>
                     ))}
                   </ul>
@@ -490,7 +639,7 @@ export default function ResumeAnalyzerView({ profile, onDataChanged }: ResumeAna
                     <span>Areas to Strengthen</span>
                   </h4>
                   <ul className="space-y-1.5 text-xs leading-relaxed list-disc pl-4">
-                    {selected.weaknesses.map((w, i) => (
+                    {(selected.weaknesses ?? []).map((w, i) => (
                       <li key={i}>{w}</li>
                     ))}
                   </ul>
@@ -503,13 +652,13 @@ export default function ResumeAnalyzerView({ profile, onDataChanged }: ResumeAna
                   <h4 className="text-xs font-semibold text-[#66758D] dark:text-[#9AA8C0]">
                     Formatting & ATS Checks
                   </h4>
-                  {selected.formatting_issues.length === 0 ? (
+                  {(selected.formatting_issues ?? []).length === 0 ? (
                     <p className="text-xs text-[#15803D] dark:text-[#46D6A0]">
                       No major ATS formatting issues detected.
                     </p>
                   ) : (
                     <ul className="space-y-1 text-xs list-disc pl-4">
-                      {selected.formatting_issues.map((f, i) => (
+                      {(selected.formatting_issues ?? []).map((f, i) => (
                         <li key={i}>{f}</li>
                       ))}
                     </ul>
@@ -521,8 +670,8 @@ export default function ResumeAnalyzerView({ profile, onDataChanged }: ResumeAna
                     Missing Keywords
                   </h4>
                   <p className="text-xs leading-relaxed">
-                    {selected.missing_keywords.length > 0
-                      ? selected.missing_keywords.join(' · ')
+                    {(selected.missing_keywords ?? []).length > 0
+                      ? (selected.missing_keywords ?? []).join(' · ')
                       : 'Strong keyword coverage detected.'}
                   </p>
                 </div>
@@ -534,7 +683,7 @@ export default function ResumeAnalyzerView({ profile, onDataChanged }: ResumeAna
                   Actionable Improvement Suggestions
                 </h4>
                 <ol className="space-y-1.5 text-xs leading-relaxed list-decimal pl-4">
-                  {selected.improvement_suggestions.map((sug, i) => (
+                  {(selected.improvement_suggestions ?? []).map((sug, i) => (
                     <li key={i}>{sug}</li>
                   ))}
                 </ol>
@@ -548,27 +697,27 @@ export default function ResumeAnalyzerView({ profile, onDataChanged }: ResumeAna
                     <span>Job Description Comparison</span>
                   </div>
                   <p className="text-xs leading-relaxed">{selected.jd_comparison.match_summary}</p>
-                  {selected.jd_comparison.missing_skills.length > 0 && (
+                  {(selected.jd_comparison.missing_skills ?? []).length > 0 && (
                     <p className="text-xs">
                       <span className="font-semibold">Missing JD Skills: </span>
-                      {selected.jd_comparison.missing_skills.join(' · ')}
+                      {(selected.jd_comparison.missing_skills ?? []).join(' · ')}
                     </p>
                   )}
-                  {selected.jd_comparison.experience_gaps.length > 0 && (
+                  {(selected.jd_comparison.experience_gaps ?? []).length > 0 && (
                     <div className="space-y-1">
                       <p className="text-xs font-semibold">Experience Gaps:</p>
                       <ul className="list-disc pl-4 text-xs space-y-1">
-                        {selected.jd_comparison.experience_gaps.map((gap, i) => (
+                        {(selected.jd_comparison.experience_gaps ?? []).map((gap, i) => (
                           <li key={i}>{gap}</li>
                         ))}
                       </ul>
                     </div>
                   )}
-                  {selected.jd_comparison.suggested_changes.length > 0 && (
+                  {(selected.jd_comparison.suggested_changes ?? []).length > 0 && (
                     <div className="space-y-1">
                       <p className="text-xs font-semibold">Tailored Edits for This Role:</p>
                       <ul className="list-disc pl-4 text-xs space-y-1">
-                        {selected.jd_comparison.suggested_changes.map((ch, i) => (
+                        {(selected.jd_comparison.suggested_changes ?? []).map((ch, i) => (
                           <li key={i}>{ch}</li>
                         ))}
                       </ul>
