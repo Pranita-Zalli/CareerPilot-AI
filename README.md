@@ -20,7 +20,7 @@ Explore CareerPilot AI here:
 
 
 ### Dashboard
-![Dashboard](docs/screenshots/dashboard.png)
+![Dashboard](docs/screenshots/Dashboard.png)
 
 ### Job Search
 ![Job Search](docs/screenshots/job-search.png)
